@@ -510,7 +510,7 @@ export function BrainStudioView({
 
       {!isSignedIn && (
         <div className="px-4 py-3 text-xs text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-lg">
-          Sign in with Google to load the cloud-hosted ria-core weights and trained pictures from Firestore.
+          Sign in to load the cloud-hosted ria-core weights and trained pictures from Firestore.
         </div>
       )}
 

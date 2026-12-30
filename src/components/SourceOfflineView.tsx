@@ -170,7 +170,7 @@ export function SourceOfflineView({
           <div className="py-8 text-center text-sm text-slate-500 border border-dashed border-slate-200 dark:border-slate-800 rounded-lg">
             {isSignedIn
               ? 'No cloud model checkpoints have been published yet. Ask the Admin to train & deploy a version in Brain & Training.'
-              : 'Sign in with Google to browse and download published ria-core model versions.'}
+              : 'Sign in to browse and download published ria-core model versions.'}
           </div>
         ) : (
           <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">

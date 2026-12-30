@@ -31,6 +31,7 @@ import {
 } from 'lucide-react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { SignedOutScreen } from './components/SignedOutScreen';
+import { AuthForm } from './components/AuthForm';
 import { ChatView } from './components/ChatView';
 import { BrainStudioView } from './components/BrainStudioView';
 import { MemoryView } from './components/MemoryView';
@@ -45,8 +46,9 @@ import {
   generateRiaApiKey,
   generateSafeId,
   handleFirestoreError,
+  refreshCurrentUser,
+  resendVerificationEmail,
   sha256HexClient,
-  signInWithGoogle,
   signOutUser,
   testConnection,
 } from './lib/firebase';
@@ -96,8 +98,10 @@ function WorkspaceApp() {
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [offlineGuest, setOfflineGuest] = useState(false);
-  const [isSigningIn, setIsSigningIn] = useState(false);
-  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [showAuthModal, setShowAuthModal] = useState(false);
+  const [verifyNotice, setVerifyNotice] = useState<string | null>(null);
+  const [checkingVerify, setCheckingVerify] = useState(false);
+  const [authTick, setAuthTick] = useState(0);
 
   const [activeView, setActiveView] = useState<AppView>('chat');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -327,6 +331,7 @@ function WorkspaceApp() {
       }
 
       setOfflineGuest(false);
+      setShowAuthModal(false);
 
       // Hydrate saved local IndexedDB data only for signed-in users
       Promise.all([
@@ -343,6 +348,12 @@ function WorkspaceApp() {
           }
         })
         .catch(() => {});
+
+      // Email/password accounts must verify their email before Firestore owner writes (prevents permission-denied errors)
+      if (!signedUser.emailVerified) {
+        await hydratePublicCloudBrain();
+        return;
+      }
 
       // Load or create user profile
       try {
@@ -633,17 +644,37 @@ function WorkspaceApp() {
       }
     });
     return unsub;
-  }, []);
+  }, [authTick]);
 
-  const handleGoogleLogin = async () => {
-    setIsSigningIn(true);
-    setAuthNotice(null);
+  const handleOpenSignIn = () => {
+    setShowAuthModal(true);
+  };
+
+  const handleResendVerification = async () => {
+    setVerifyNotice(null);
     try {
-      await signInWithGoogle();
+      await resendVerificationEmail();
+      setVerifyNotice('Verification email sent! Check your inbox or spam folder.');
+    } catch (err) {
+      setVerifyNotice(err instanceof Error ? err.message : 'Could not send verification email.');
+    }
+  };
+
+  const handleRefreshVerification = async () => {
+    setCheckingVerify(true);
+    setVerifyNotice(null);
+    try {
+      const updated = await refreshCurrentUser();
+      if (updated?.emailVerified) {
+        setUser(updated);
+        setAuthTick((t) => t + 1);
+      } else {
+        setVerifyNotice('Not verified yet — click the link in your email first, then tap again.');
+      }
     } catch {
-      setAuthNotice('Sign-in was cancelled or blocked. Please allow pop-ups and try again.');
+      setVerifyNotice('Could not refresh verification status. Please try again.');
     } finally {
-      setIsSigningIn(false);
+      setCheckingVerify(false);
     }
   };
 
@@ -1404,7 +1435,7 @@ function WorkspaceApp() {
   };
 
   const handleDownloadModel = async (target: RiaBrainManifest) => {
-    if (!user) throw new Error('Sign in with Google to download cloud model weights.');
+    if (!user) throw new Error('Sign in to download cloud model weights.');
     const safeVer = target.version.trim().replace(/[^a-zA-Z0-9_-]/g, '_');
     const fetchedShards: Array<{ shardIndex: number; payload: string }> = [];
 
@@ -1515,7 +1546,7 @@ function WorkspaceApp() {
     responseText: string,
     feedback: LearningQueueItem['feedback']
   ) => {
-    if (!user) throw new Error('Sign in with Google to submit examples to the Admin Learning Queue.');
+    if (!user) throw new Error('Sign in to submit examples to the Admin Learning Queue.');
     const cleanPrompt = promptText.trim().slice(0, 4000);
     const cleanResponse = responseText.trim().slice(0, 12000);
     if (!cleanPrompt || !cleanResponse) return;
@@ -1592,7 +1623,6 @@ function WorkspaceApp() {
   if (!user && !offlineGuest) {
     return (
       <SignedOutScreen
-        onGoogleSignIn={handleGoogleLogin}
         onContinueOffline={() => {
           setOfflineGuest(true);
           setMode('cloud');
@@ -1601,8 +1631,6 @@ function WorkspaceApp() {
           setActiveConversationId(null);
           setMessages([]);
         }}
-        isSigningIn={isSigningIn}
-        authNotice={authNotice}
       />
     );
   }
@@ -1671,10 +1699,10 @@ function WorkspaceApp() {
           ) : (
             <button
               type="button"
-              onClick={handleGoogleLogin}
+              onClick={handleOpenSignIn}
               className="w-full h-8 px-2.5 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-md"
             >
-              Sign in with Google
+              Sign in / Create account
             </button>
           )}
         </div>
@@ -1751,6 +1779,32 @@ function WorkspaceApp() {
         </header>
 
         <main className="flex-1 overflow-y-auto">
+          {user && !user.emailVerified && (
+            <div className="px-4 md:px-6 py-2.5 border-b border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-300">
+              <span>
+                Verify <strong>{user.email}</strong> via the link we emailed you to unlock cloud sync, API keys, and Admin access.
+                {verifyNotice ? ` · ${verifyNotice}` : ''}
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleResendVerification}
+                  className="px-2.5 py-1 rounded border border-amber-300 dark:border-amber-700 hover:bg-amber-100 dark:hover:bg-amber-900/50 font-medium"
+                >
+                  Resend email
+                </button>
+                <button
+                  type="button"
+                  onClick={handleRefreshVerification}
+                  disabled={checkingVerify}
+                  className="px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-700 text-white font-medium disabled:opacity-60"
+                >
+                  {checkingVerify ? 'Checking...' : "I've verified"}
+                </button>
+              </div>
+            </div>
+          )}
+
           {activeView === 'chat' && (
             <ChatView
               conversations={conversations}
@@ -1767,7 +1821,7 @@ function WorkspaceApp() {
               onLoadLocalPictures={handleLoadLocalPictures}
               onGoToDownloads={() => setActiveView('source')}
               isGuest={!user}
-              onSignIn={handleGoogleLogin}
+              onSignIn={handleOpenSignIn}
               onModeChange={setMode}
               onSelectConversation={setActiveConversationId}
               onNewConversation={() => {
@@ -1874,6 +1928,33 @@ function WorkspaceApp() {
           )}
         </main>
       </div>
+
+      {showAuthModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60"
+          onClick={() => setShowAuthModal(false)}
+        >
+          <div
+            className="w-full max-w-sm bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 shadow-xl space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                Sign in to ria
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowAuthModal(false)}
+                aria-label="Close sign-in dialog"
+                className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <AuthForm compact onSuccess={() => setShowAuthModal(false)} />
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -203,7 +203,7 @@ console.log(data.choices[0].message.content);`;
 
       {!isSignedIn && (
         <div className="px-4 py-3 text-xs text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-lg">
-          Sign in with Google to persist developer API keys and usage analytics in Firestore.
+          Sign in with your email account to persist developer API keys and usage analytics in Firestore.
         </div>
       )}
 
