@@ -117,13 +117,19 @@ service cloud.firestore {
 
     function isValidApiKeyLookup(data) {
       return data.keys().hasAll(['ownerId', 'keyPrefix', 'rpmLimit', 'tpmLimit', 'dailyTokenLimit', 'status', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'keyPrefix', 'rpmLimit', 'tpmLimit', 'dailyTokenLimit', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'keyPrefix', 'rpmLimit', 'tpmLimit', 'dailyTokenLimit', 'totalRequests', 'totalTokens', 'inputTokens', 'outputTokens', 'lastModel', 'lastLatencyMs', 'lastUsedAt', 'status', 'createdAt', 'updatedAt'])
         && isValidId(data.ownerId)
-        && data.ownerId == request.auth.uid
         && isBoundedString(data.keyPrefix, 4, 24)
         && data.rpmLimit is number && data.rpmLimit >= 1 && data.rpmLimit <= 10000
         && data.tpmLimit is number && data.tpmLimit >= 100 && data.tpmLimit <= 10000000
         && data.dailyTokenLimit is number && data.dailyTokenLimit >= 1000 && data.dailyTokenLimit <= 500000000
+        && (!('totalRequests' in data) || (data.totalRequests is number && data.totalRequests >= 0 && data.totalRequests <= 100000000))
+        && (!('totalTokens' in data) || (data.totalTokens is number && data.totalTokens >= 0 && data.totalTokens <= 10000000000))
+        && (!('inputTokens' in data) || (data.inputTokens is number && data.inputTokens >= 0 && data.inputTokens <= 10000000000))
+        && (!('outputTokens' in data) || (data.outputTokens is number && data.outputTokens >= 0 && data.outputTokens <= 10000000000))
+        && (!('lastModel' in data) || isBoundedString(data.lastModel, 1, 64))
+        && (!('lastLatencyMs' in data) || (data.lastLatencyMs is number && data.lastLatencyMs >= 0 && data.lastLatencyMs <= 300000))
+        && (!('lastUsedAt' in data) || data.lastUsedAt is timestamp)
         && data.status in ['active', 'revoked']
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -363,18 +369,37 @@ service cloud.firestore {
         && isValidId(keyHash)
         && keyHash.matches('^[a-f0-9]{64}$')
         && isValidApiKeyLookup(incoming())
+        && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if isVerified()
-        && isValidId(keyHash)
+      allow update: if isValidId(keyHash)
         && keyHash.matches('^[a-f0-9]{64}$')
         && isValidApiKeyLookup(incoming())
-        && existing().ownerId == request.auth.uid
         && incoming().ownerId == existing().ownerId
         && incoming().keyPrefix == existing().keyPrefix
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['rpmLimit', 'tpmLimit', 'dailyTokenLimit', 'status', 'updatedAt']);
+        && (
+          (
+            isVerified()
+            && existing().ownerId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['rpmLimit', 'tpmLimit', 'dailyTokenLimit', 'status', 'updatedAt'])
+          ) || (
+            existing().status == 'active'
+            && incoming().status == 'active'
+            && incoming().rpmLimit == existing().rpmLimit
+            && incoming().tpmLimit == existing().tpmLimit
+            && incoming().dailyTokenLimit == existing().dailyTokenLimit
+            && incoming().diff(existing()).affectedKeys().hasOnly(['totalRequests', 'totalTokens', 'inputTokens', 'outputTokens', 'lastModel', 'lastLatencyMs', 'lastUsedAt', 'updatedAt'])
+            && incoming().totalRequests == existing().get('totalRequests', 0) + 1
+            && incoming().totalTokens >= existing().get('totalTokens', 0)
+            && incoming().totalTokens <= existing().get('totalTokens', 0) + 250000
+            && incoming().inputTokens >= existing().get('inputTokens', 0)
+            && incoming().inputTokens <= existing().get('inputTokens', 0) + 200000
+            && incoming().outputTokens >= existing().get('outputTokens', 0)
+            && incoming().outputTokens <= existing().get('outputTokens', 0) + 100000
+          )
+        );
       allow delete: if isVerified() && isValidId(keyHash) && existing().ownerId == request.auth.uid;
     }
 

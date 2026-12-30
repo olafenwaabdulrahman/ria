@@ -356,7 +356,7 @@ console.log(data.choices[0].message.content);`;
                           k.dailyTokenLimit.toLocaleString()
                         )}
                       </td>
-                      <td className="px-4 py-3 text-right tabular-nums text-xs text-slate-600 dark:text-slate-300">
+                      <td className="px-4 py-3 text-right tabular-nums whitespace-nowrap text-xs text-slate-600 dark:text-slate-300">
                         {k.totalRequests} req · {k.totalTokens.toLocaleString()} tok
                       </td>
                       <td className="px-4 py-3 text-xs font-medium">

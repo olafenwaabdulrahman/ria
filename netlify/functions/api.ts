@@ -266,6 +266,59 @@ async function verifyApiKeyInFirestore(keyHash: string): Promise<RegisteredKey |
   }
 }
 
+async function recordApiKeyUsageInFirestore(opts: {
+  keyHash: string;
+  promptTokens: number;
+  outputTokens: number;
+  model: string;
+  latencyMs: number;
+}): Promise<void> {
+  if (!/^[a-f0-9]{64}$/.test(opts.keyHash)) return;
+  try {
+    const { projectId, databaseId } = loadFirebaseConfig();
+    const docName = `projects/${projectId}/databases/${databaseId}/documents/apiKeyLookup/${opts.keyHash}`;
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents:commit`;
+    const pTok = Math.max(0, Math.min(200000, Math.round(opts.promptTokens)));
+    const oTok = Math.max(0, Math.min(100000, Math.round(opts.outputTokens)));
+    const tTok = Math.max(0, Math.min(250000, pTok + oTok));
+    const lat = Math.max(0, Math.min(300000, Math.round(opts.latencyMs)));
+    const safeModel = String(opts.model || 'ria-core').slice(0, 64);
+
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        writes: [
+          {
+            update: {
+              name: docName,
+              fields: {
+                lastModel: { stringValue: safeModel },
+                lastLatencyMs: { integerValue: String(lat) },
+              },
+            },
+            updateMask: { fieldPaths: ['lastModel', 'lastLatencyMs'] },
+            updateTransforms: [
+              { fieldPath: 'totalRequests', increment: { integerValue: '1' } },
+              { fieldPath: 'totalTokens', increment: { integerValue: String(tTok) } },
+              { fieldPath: 'inputTokens', increment: { integerValue: String(pTok) } },
+              { fieldPath: 'outputTokens', increment: { integerValue: String(oTok) } },
+              { fieldPath: 'lastUsedAt', setToServerValue: 'REQUEST_TIME' },
+              { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+            ],
+            currentDocument: { exists: true },
+          },
+        ],
+      }),
+    });
+    if (!res.ok) {
+      console.warn('API key usage commit skipped:', res.status, await res.text().catch(() => ''));
+    }
+  } catch (err) {
+    console.warn('API key usage commit failed:', err);
+  }
+}
+
 function matchPicture(prompt: string, pool: PictureSample[]): PictureSample | null {
   if (pool.length === 0) return null;
   const stop = new Set(['draw', 'create', 'generate', 'make', 'render', 'show', 'me', 'an', 'a', 'the', 'image', 'visual', 'svg', 'diagram', 'illustration', 'picture', 'art', 'of']);
@@ -734,6 +787,17 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
         }
       }
       const outputTokens = estimateTokens(content);
+      const latencyMs = Math.max(1, Date.now() - startedAt);
+      const upstreamLabel = brain ? `ria-core-v${brain.version}` : 'ria-core-cloud';
+      if (!envAuthorized) {
+        await recordApiKeyUsageInFirestore({
+          keyHash,
+          promptTokens: estPrompt,
+          outputTokens,
+          model: upstreamLabel,
+          latencyMs,
+        });
+      }
       return buildCompletionResponse({
         id: reqId,
         model: modelName,
@@ -743,8 +807,8 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
         outputTokens,
         riaMeta: {
           key_prefix: rawKey.slice(0, 16),
-          upstream_model: brain ? `ria-core-v${brain.version}` : 'ria-core-cloud',
-          latency_ms: Math.max(1, Date.now() - startedAt),
+          upstream_model: upstreamLabel,
+          latency_ms: latencyMs,
           cost_usd: 0,
         },
       });
@@ -778,6 +842,16 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
       const interaction = await ai.interactions.create(payload as never);
       const content = interaction.output_text || '';
       const outputTokens = estimateTokens(content);
+      const latencyMs = Math.max(1, Date.now() - startedAt);
+      if (!envAuthorized) {
+        await recordApiKeyUsageInFirestore({
+          keyHash,
+          promptTokens: estPrompt,
+          outputTokens,
+          model: upstreamModel,
+          latencyMs,
+        });
+      }
       return buildCompletionResponse({
         id: reqId,
         model: modelName,
@@ -788,7 +862,7 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
         riaMeta: {
           key_prefix: rawKey.slice(0, 16),
           upstream_model: upstreamModel,
-          latency_ms: Math.max(1, Date.now() - startedAt),
+          latency_ms: latencyMs,
           cost_usd: 0,
         },
       });

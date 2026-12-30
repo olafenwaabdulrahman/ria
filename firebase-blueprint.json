@@ -236,6 +236,13 @@
         "rpmLimit": { "type": "number" },
         "tpmLimit": { "type": "number" },
         "dailyTokenLimit": { "type": "number" },
+        "totalRequests": { "type": "number" },
+        "totalTokens": { "type": "number" },
+        "inputTokens": { "type": "number" },
+        "outputTokens": { "type": "number" },
+        "lastModel": { "type": "string", "maxLength": 64 },
+        "lastLatencyMs": { "type": "number" },
+        "lastUsedAt": { "type": "string", "format": "date-time" },
         "status": { "type": "string", "enum": ["active", "revoked"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

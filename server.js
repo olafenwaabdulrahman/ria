@@ -494,6 +494,47 @@ async function verifyApiKeyInFirestore(keyHash) {
     return null;
   }
 }
+async function recordApiKeyUsageInFirestore(opts) {
+  if (!/^[a-f0-9]{64}$/.test(opts.keyHash)) return;
+  try {
+    const { projectId, databaseId } = getFirebaseRestConfig();
+    const docName = `projects/${projectId}/databases/${databaseId}/documents/apiKeyLookup/${opts.keyHash}`;
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents:commit`;
+    const pTok = Math.max(0, Math.min(2e5, Math.round(opts.promptTokens)));
+    const oTok = Math.max(0, Math.min(1e5, Math.round(opts.outputTokens)));
+    const tTok = Math.max(0, Math.min(25e4, pTok + oTok));
+    const lat = Math.max(0, Math.min(3e5, Math.round(opts.latencyMs)));
+    const safeModel = String(opts.model || "ria-core").slice(0, 64);
+    await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        writes: [
+          {
+            update: {
+              name: docName,
+              fields: {
+                lastModel: { stringValue: safeModel },
+                lastLatencyMs: { integerValue: String(lat) }
+              }
+            },
+            updateMask: { fieldPaths: ["lastModel", "lastLatencyMs"] },
+            updateTransforms: [
+              { fieldPath: "totalRequests", increment: { integerValue: "1" } },
+              { fieldPath: "totalTokens", increment: { integerValue: String(tTok) } },
+              { fieldPath: "inputTokens", increment: { integerValue: String(pTok) } },
+              { fieldPath: "outputTokens", increment: { integerValue: String(oTok) } },
+              { fieldPath: "lastUsedAt", setToServerValue: "REQUEST_TIME" },
+              { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }
+            ],
+            currentDocument: { exists: true }
+          }
+        ]
+      })
+    });
+  } catch {
+  }
+}
 function checkAndConsumeRateLimit(entry, estimatedPromptTokens) {
   const now = Date.now();
   const oneMinAgo = now - 6e4;
@@ -1355,7 +1396,18 @@ app.post("/api/v1/chat/completions", async (req, res) => {
       }
     }
     const outputTokens = estimateTokens(content);
+    const latencyMs = Math.max(1, Date.now() - startedAt);
+    const upstreamLabel = serverBrain ? `ria-core-v${serverBrain.version}` : "ria-core-untrained";
     const costUsd = Number((estPrompt / 1e6 * 0.08 + outputTokens / 1e6 * 0.16).toFixed(6));
+    if (reg.ownerId !== "env") {
+      void recordApiKeyUsageInFirestore({
+        keyHash,
+        promptTokens: estPrompt,
+        outputTokens,
+        model: upstreamLabel,
+        latencyMs
+      });
+    }
     sendOpenAiCompletion(res, {
       id: reqId,
       model: modelName,
@@ -1365,8 +1417,8 @@ app.post("/api/v1/chat/completions", async (req, res) => {
       outputTokens,
       riaMeta: {
         key_prefix: reg.keyPrefix,
-        upstream_model: serverBrain ? `ria-core-v${serverBrain.version}` : "ria-core-untrained",
-        latency_ms: Math.max(1, Date.now() - startedAt),
+        upstream_model: upstreamLabel,
+        latency_ms: latencyMs,
         cost_usd: costUsd,
         rate_limit_remaining_rpm: rateCheck.remainingRpm
       }
@@ -1399,9 +1451,18 @@ app.post("/api/v1/chat/completions", async (req, res) => {
     }
     const interaction = await ai.interactions.create(payload);
     const content = interaction.output_text || "";
-    const latencyMs = Date.now() - startedAt;
+    const latencyMs = Math.max(1, Date.now() - startedAt);
     const outputTokens = estimateTokens(content);
     const costUsd = calcCost(upstreamModel, estPrompt, outputTokens, 0);
+    if (reg.ownerId !== "env") {
+      void recordApiKeyUsageInFirestore({
+        keyHash,
+        promptTokens: estPrompt,
+        outputTokens,
+        model: upstreamModel,
+        latencyMs
+      });
+    }
     sendOpenAiCompletion(res, {
       id: reqId,
       model: modelName,

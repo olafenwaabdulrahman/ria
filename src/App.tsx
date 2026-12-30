@@ -7,6 +7,7 @@ import {
   getDoc,
   getDocs,
   limit,
+  onSnapshot,
   orderBy,
   query,
   serverTimestamp,
@@ -180,6 +181,43 @@ function WorkspaceApp() {
     }
     idbStore.getMessagesByConversation(activeConversationId).then(setMessages).catch(() => {});
   }, [activeConversationId, user]);
+
+  // Real-time external API key request & token counter sync
+  const activeKeyHashesSig = user
+    ? apiKeys
+        .map((k) => k.keyHash)
+        .filter((h) => /^[a-f0-9]{64}$/.test(h))
+        .sort()
+        .join(',')
+    : '';
+  useEffect(() => {
+    if (!user || !activeKeyHashesSig) return;
+    const hashes = activeKeyHashesSig.split(',');
+    const unsubs = hashes.map((keyHash) =>
+      onSnapshot(
+        doc(db, 'apiKeyLookup', keyHash),
+        (snap) => {
+          if (!snap.exists()) return;
+          const ld = snap.data();
+          const reqs = Number(ld.totalRequests || 0);
+          const toks = Number(ld.totalTokens || 0);
+          setApiKeys((prev) =>
+            prev.map((item) => {
+              if (item.keyHash !== keyHash) return item;
+              const nextReqs = Math.max(item.totalRequests, reqs);
+              const nextToks = Math.max(item.totalTokens, toks);
+              if (nextReqs === item.totalRequests && nextToks === item.totalTokens) return item;
+              return { ...item, totalRequests: nextReqs, totalTokens: nextToks };
+            })
+          );
+        },
+        () => {}
+      )
+    );
+    return () => {
+      unsubs.forEach((u) => u());
+    };
+  }, [user, activeKeyHashesSig]);
 
   // Public Cloud Brain manifest + picture hydration (works for both guests and signed-in users)
   const hydratePublicCloudBrain = async () => {
@@ -425,10 +463,28 @@ function WorkspaceApp() {
                     rpmLimit: k.rpmLimit,
                     tpmLimit: k.tpmLimit,
                     dailyTokenLimit: k.dailyTokenLimit,
+                    totalRequests: k.totalRequests || 0,
+                    totalTokens: k.totalTokens || 0,
                     status: k.status,
                     createdAt: serverTimestamp(),
                     updatedAt: serverTimestamp(),
                   });
+                }
+                const ld = snap.data();
+                const reqs = Number(ld.totalRequests || 0);
+                const toks = Number(ld.totalTokens || 0);
+                if (reqs > k.totalRequests || toks > k.totalTokens) {
+                  setApiKeys((prev) =>
+                    prev.map((item) =>
+                      item.keyHash === k.keyHash
+                        ? {
+                            ...item,
+                            totalRequests: Math.max(item.totalRequests, reqs),
+                            totalTokens: Math.max(item.totalTokens, toks),
+                          }
+                        : item
+                    )
+                  );
                 }
               })
               .catch(() => {});
@@ -846,6 +902,8 @@ function WorkspaceApp() {
           rpmLimit: record.rpmLimit,
           tpmLimit: record.tpmLimit,
           dailyTokenLimit: record.dailyTokenLimit,
+          totalRequests: 0,
+          totalTokens: 0,
           status: 'active',
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
