@@ -1,0 +1,6 @@
+{
+  "name": "ria",
+  "description": "Fast, multimodal, open-source browser-and-cloud AI workspace with offline WebAssembly memory, IndexedDB storage, Google Workspace connectors, developer API keys, usage analytics, and Paystack token billing.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

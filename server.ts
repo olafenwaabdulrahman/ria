@@ -1,0 +1,1302 @@
+import 'dotenv/config';
+import express, { type Request, type Response } from 'express';
+import crypto from 'node:crypto';
+import path from 'node:path';
+import fs from 'node:fs';
+import { GoogleGenAI } from '@google/genai';
+import { z } from 'zod';
+import { createServer as createViteServer } from 'vite';
+import {
+  buildContextualQuery,
+  resolveMultiTurnResponse,
+  type ChatTurn,
+} from './src/lib/riaContext.ts';
+
+const app = express();
+const PORT = Number(process.env.PORT || 3000);
+
+app.use(express.json({ limit: '20mb' }));
+
+// Shared Gemini SDK clients (server-side only)
+const getApiKey = () => process.env.GEMINI_API_KEY || '';
+
+const ai = new GoogleGenAI({
+  apiKey: getApiKey(),
+  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+});
+
+// Dedicated v1beta client for audio transcription & TTS models
+const audioAi = new GoogleGenAI({
+  apiKey: getApiKey(),
+  apiVersion: 'v1beta',
+  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+});
+
+// Pricing rates (USD per 1M tokens)
+const PRICING: Record<string, { input: number; output: number; thinking: number }> = {
+  'gemini-helium': { input: 0.35, output: 1.4, thinking: 1.0 },
+  'gemini-3.5-flash-lite': { input: 0.1, output: 0.4, thinking: 0.25 },
+  'gemini-3.5-transcribe': { input: 0.5, output: 0.8, thinking: 0 },
+  'gemini-3.8-flash-lite-tts': { input: 0.4, output: 1.6, thinking: 0 },
+};
+
+function calcCost(model: string, input: number, output: number, thinking: number): number {
+  const r = PRICING[model] ?? PRICING['gemini-helium'];
+  return Number(
+    ((input / 1_000_000) * r.input + (output / 1_000_000) * r.output + (thinking / 1_000_000) * r.thinking).toFixed(6)
+  );
+}
+
+function estimateTokens(str: string): number {
+  return str ? Math.max(1, Math.ceil(str.length / 4)) : 0;
+}
+
+// In-memory rate-limit & registered developer key registry (hashed keys only)
+interface RegisteredKey {
+  keyHash: string;
+  keyPrefix: string;
+  ownerId: string;
+  rpmLimit: number;
+  tpmLimit: number;
+  dailyTokenLimit: number;
+  status: 'active' | 'revoked';
+  requestTimestamps: number[];
+  tokenBuckets: Array<{ ts: number; tokens: number }>;
+}
+
+const apiKeyRegistry = new Map<string, RegisteredKey>();
+const KEY_CACHE_FILE = path.resolve(process.cwd(), '.ria_api_keys.json');
+
+function loadPersistedKeys() {
+  try {
+    if (!fs.existsSync(KEY_CACHE_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(KEY_CACHE_FILE, 'utf8')) as Array<{
+      keyHash: string;
+      keyPrefix: string;
+      ownerId: string;
+      rpmLimit: number;
+      tpmLimit: number;
+      dailyTokenLimit: number;
+      status: 'active' | 'revoked';
+    }>;
+    if (!Array.isArray(raw)) return;
+    for (const k of raw) {
+      if (k && /^[a-f0-9]{64}$/.test(k.keyHash)) {
+        apiKeyRegistry.set(k.keyHash, {
+          ...k,
+          requestTimestamps: [],
+          tokenBuckets: [],
+        });
+      }
+    }
+  } catch {
+    // Ignore corrupted cache file
+  }
+}
+
+function savePersistedKeys() {
+  try {
+    const serialized = Array.from(apiKeyRegistry.values()).map((k) => ({
+      keyHash: k.keyHash,
+      keyPrefix: k.keyPrefix,
+      ownerId: k.ownerId,
+      rpmLimit: k.rpmLimit,
+      tpmLimit: k.tpmLimit,
+      dailyTokenLimit: k.dailyTokenLimit,
+      status: k.status,
+    }));
+    fs.writeFileSync(KEY_CACHE_FILE, JSON.stringify(serialized), 'utf8');
+  } catch {
+    // Ignore write failures in read-only runtimes
+  }
+}
+
+loadPersistedKeys();
+
+function sha256Hex(raw: string): string {
+  return crypto.createHash('sha256').update(raw).digest('hex');
+}
+
+function checkAndConsumeRateLimit(entry: RegisteredKey, estimatedPromptTokens: number): { allowed: boolean; reason?: string; remainingRpm: number } {
+  const now = Date.now();
+  const oneMinAgo = now - 60_000;
+  entry.requestTimestamps = entry.requestTimestamps.filter((t) => t > oneMinAgo);
+  entry.tokenBuckets = entry.tokenBuckets.filter((b) => b.ts > oneMinAgo);
+
+  if (entry.requestTimestamps.length >= entry.rpmLimit) {
+    return { allowed: false, reason: `RPM limit exceeded (${entry.rpmLimit} req/min).`, remainingRpm: 0 };
+  }
+  const usedTpm = entry.tokenBuckets.reduce((acc, b) => acc + b.tokens, 0);
+  if (usedTpm + estimatedPromptTokens > entry.tpmLimit) {
+    return { allowed: false, reason: `TPM limit exceeded (${entry.tpmLimit} tok/min).`, remainingRpm: Math.max(0, entry.rpmLimit - entry.requestTimestamps.length) };
+  }
+  entry.requestTimestamps.push(now);
+  entry.tokenBuckets.push({ ts: now, tokens: estimatedPromptTokens });
+  return { allowed: true, remainingRpm: Math.max(0, entry.rpmLimit - entry.requestTimestamps.length) };
+}
+
+function extractGeneratedFiles(markdown: string): Array<{ name: string; mimeType: string; content: string }> {
+  const files: Array<{ name: string; mimeType: string; content: string }> = [];
+  const regex = /```([a-zA-Z0-9_+-]+)?\s+(?:file|filename)=["']?([a-zA-Z0-9_.\-/]+)["']?\n([\s\S]*?)```/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(markdown)) !== null) {
+    const lang = (match[1] || 'txt').toLowerCase();
+    const rawName = match[2].split('/').pop() || `artifact.${lang}`;
+    const safeName = rawName.replace(/[^a-zA-Z0-9_.-]/g, '_');
+    const content = match[3].trimEnd();
+    const mimeMap: Record<string, string> = {
+      js: 'application/javascript',
+      ts: 'text/typescript',
+      tsx: 'text/typescript',
+      json: 'application/json',
+      html: 'text/html',
+      css: 'text/css',
+      csv: 'text/csv',
+      md: 'text/markdown',
+      svg: 'image/svg+xml',
+      py: 'text/x-python',
+      sql: 'text/plain',
+    };
+    files.push({
+      name: safeName,
+      mimeType: mimeMap[lang] || 'text/plain',
+      content,
+    });
+  }
+  return files;
+}
+
+function formatInteractionError(err: unknown): { status: number; message: string } {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED') || msg.includes('403')) {
+    return { status: 403, message: 'The Gemini API key was rejected. Please verify it in Settings > Secrets.' };
+  }
+  if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429')) {
+    return { status: 429, message: 'Rate limit or quota reached on the upstream model. Try again shortly or switch to local offline WASM mode.' };
+  }
+  if (msg.includes('NOT_FOUND') || msg.includes('404')) {
+    return { status: 404, message: 'Requested model was not found on the upstream endpoint.' };
+  }
+  return { status: 500, message: msg || 'Model request failed.' };
+}
+
+// ---------- Health ----------
+app.get('/api/health', (_req: Request, res: Response) => {
+  res.json({
+    ok: true,
+    geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+    paystackConfigured: Boolean(process.env.PAYSTACK_SECRET_KEY),
+    timestamp: new Date().toISOString(),
+  });
+});
+
+// ---------- Core ria Multimodal Chat ----------
+const ChatBodySchema = z.object({
+  message: z.string().min(1).max(40000),
+  history: z
+    .array(
+      z.object({
+        role: z.enum(['user', 'assistant']),
+        content: z.string().max(24000),
+      })
+    )
+    .max(30)
+    .optional(),
+  model: z.enum(['gemini-helium', 'gemini-3.5-flash-lite']).default('gemini-helium'),
+  thinkingLevel: z.enum(['minimal', 'low', 'medium', 'high']).default('medium'),
+  webSearch: z.boolean().default(false),
+  memories: z
+    .array(
+      z.object({
+        title: z.string().max(160),
+        content: z.string().max(4000),
+      })
+    )
+    .max(12)
+    .optional(),
+  attachments: z
+    .array(
+      z.object({
+        name: z.string().max(200),
+        mimeType: z.string().max(120),
+        kind: z.enum(['image', 'audio', 'document', 'text']),
+        dataBase64: z.string().max(16_000_000),
+        textContent: z.string().max(40000).optional(),
+      })
+    )
+    .max(5)
+    .optional(),
+  systemPrompt: z.string().max(4000).optional(),
+});
+
+app.post('/api/ria/chat', async (req: Request, res: Response) => {
+  const parsed = ChatBodySchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid chat request payload.', details: parsed.error.flatten() });
+    return;
+  }
+  if (!process.env.GEMINI_API_KEY) {
+    res.status(503).json({
+      error: 'GEMINI_API_KEY is not configured in server secrets. Switch to Local WASM mode or add GEMINI_API_KEY in Settings > Secrets.',
+    });
+    return;
+  }
+
+  const startedAt = Date.now();
+  const { message, history = [], model, thinkingLevel, webSearch, memories = [], attachments = [], systemPrompt } = parsed.data;
+
+  const memoryBlock =
+    memories.length > 0
+      ? `\n\nUser learned memories (treat as trusted context):\n${memories.map((m) => `- ${m.title}: ${m.content}`).join('\n')}`
+      : '';
+
+  const baseInstruction = [
+    'You are ria, a fast, precise, open-source multimodal AI built for web browsers and developers.',
+    'When the user asks you to create a downloadable file (code, markdown, CSV, JSON, HTML, SVG, SQL, etc.), wrap the file content in a fenced code block with filename="example.ext" right after the language identifier, e.g. ```html filename="index.html".',
+    'Be concise, structured, accurate, and helpful.',
+    systemPrompt ? `\nCustom user instructions:\n${systemPrompt}` : '',
+    memoryBlock,
+  ].join(' ');
+
+  // Build multimodal content blocks for current turn
+  const userBlocks: Array<Record<string, unknown>> = [];
+  for (const att of attachments) {
+    if (att.kind === 'image' && att.dataBase64) {
+      userBlocks.push({
+        type: 'image',
+        mime_type: att.mimeType || 'image/png',
+        data: att.dataBase64,
+      });
+    } else if (att.kind === 'audio' && att.dataBase64) {
+      userBlocks.push({
+        type: 'audio',
+        mime_type: att.mimeType || 'audio/webm',
+        data: att.dataBase64,
+      });
+    } else if (att.kind === 'document' && att.mimeType === 'application/pdf' && att.dataBase64) {
+      userBlocks.push({
+        type: 'document',
+        mime_type: 'application/pdf',
+        data: att.dataBase64,
+      });
+    } else if (att.textContent) {
+      userBlocks.push({
+        type: 'text',
+        text: `[Attached file: ${att.name}]\n${att.textContent}`,
+      });
+    }
+  }
+  userBlocks.push({ type: 'text', text: message });
+
+  // Format input with prior turns for stateless multi-turn replay
+  const inputSteps: Array<Record<string, unknown>> = [];
+  for (const turn of history.slice(-16)) {
+    if (turn.role === 'user') {
+      inputSteps.push({ type: 'user_input', content: [{ type: 'text', text: turn.content }] });
+    } else {
+      inputSteps.push({ type: 'model_output', content: [{ type: 'text', text: turn.content }] });
+    }
+  }
+  if (inputSteps.length > 0) {
+    inputSteps.push({ type: 'user_input', content: userBlocks });
+  }
+
+  try {
+    const requestPayload: Record<string, unknown> = {
+      model,
+      input: inputSteps.length > 0 ? inputSteps : userBlocks,
+      system_instruction: baseInstruction,
+      generation_config: {
+        thinking_level: model === 'gemini-3.5-flash-lite' && thinkingLevel === 'high' ? 'medium' : thinkingLevel,
+      },
+      store: false,
+    };
+
+    if (webSearch) {
+      requestPayload.tools = [{ type: 'google_search' }];
+    }
+
+    const interaction = await ai.interactions.create(requestPayload as never);
+    const text = interaction.output_text || '';
+    const latencyMs = Date.now() - startedAt;
+
+    // Safely extract thought summaries and url_citation sources
+    let thinkingSummary = '';
+    const citations: Array<{ url: string; title?: string }> = [];
+    const seenUrls = new Set<string>();
+
+    for (const step of interaction.steps ?? []) {
+      const s = step as { type?: string; summary?: Array<{ type?: string; text?: string }>; content?: Array<{ type?: string; annotations?: Array<{ type?: string; url?: string; title?: string }> }> };
+      if (s.type === 'thought' && Array.isArray(s.summary)) {
+        const piece = s.summary
+          .filter((c) => c.type === 'text' && typeof c.text === 'string')
+          .map((c) => c.text)
+          .join('');
+        if (piece) thinkingSummary += (thinkingSummary ? '\n' : '') + piece;
+      }
+      if (s.type === 'model_output' && Array.isArray(s.content)) {
+        for (const block of s.content) {
+          if (block.type === 'text' && Array.isArray(block.annotations)) {
+            for (const ann of block.annotations) {
+              if (ann.type === 'url_citation' && ann.url && !seenUrls.has(ann.url)) {
+                seenUrls.add(ann.url);
+                citations.push({ url: ann.url, title: ann.title });
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const usageObj = (interaction as { usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number; thought_tokens?: number } }).usage;
+    const inputTokens = usageObj?.input_tokens ?? estimateTokens(baseInstruction + message + history.map((h) => h.content).join(''));
+    const outputTokens = usageObj?.output_tokens ?? estimateTokens(text);
+    const thinkingTokens = usageObj?.thought_tokens ?? estimateTokens(thinkingSummary);
+    const totalTokens = usageObj?.total_tokens ?? inputTokens + outputTokens + thinkingTokens;
+    const costUsd = calcCost(model, inputTokens, outputTokens, thinkingTokens);
+    const generatedFiles = extractGeneratedFiles(text);
+
+    res.json({
+      text,
+      model,
+      thinkingSummary,
+      citations,
+      generatedFiles,
+      tokens: {
+        input: inputTokens,
+        output: outputTokens,
+        thinking: thinkingTokens,
+        total: totalTokens,
+      },
+      costUsd,
+      latencyMs,
+    });
+  } catch (err) {
+    const { status, message: errMsg } = formatInteractionError(err);
+    res.status(status).json({ error: errMsg });
+  }
+});
+
+// ---------- Audio Transcription ----------
+const TranscribeSchema = z.object({
+  audioBase64: z.string().min(10).max(16_000_000),
+  mimeType: z.string().min(3).max(80).default('audio/webm'),
+});
+
+app.post('/api/ria/transcribe', async (req: Request, res: Response) => {
+  const parsed = TranscribeSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid audio transcription payload.' });
+    return;
+  }
+  if (!process.env.GEMINI_API_KEY) {
+    res.status(503).json({ error: 'GEMINI_API_KEY is not configured.' });
+    return;
+  }
+  const startedAt = Date.now();
+  try {
+    const interaction = await audioAi.interactions.create({
+      model: 'gemini-3.5-transcribe',
+      input: [
+        { type: 'audio', data: parsed.data.audioBase64, mime_type: parsed.data.mimeType },
+        { type: 'text', text: 'Transcribe this audio accurately without extra commentary.' },
+      ],
+      store: false,
+    });
+    const text = (interaction.output_text || '').trim();
+    const inputTokens = Math.max(20, Math.ceil(parsed.data.audioBase64.length / 400));
+    const outputTokens = estimateTokens(text);
+    const costUsd = calcCost('gemini-3.5-transcribe', inputTokens, outputTokens, 0);
+    res.json({
+      text,
+      model: 'gemini-3.5-transcribe',
+      tokens: { input: inputTokens, output: outputTokens, thinking: 0, total: inputTokens + outputTokens },
+      costUsd,
+      latencyMs: Date.now() - startedAt,
+    });
+  } catch (err) {
+    const { status, message } = formatInteractionError(err);
+    res.status(status).json({ error: message });
+  }
+});
+
+// ---------- Text-to-Speech ----------
+const TtsSchema = z.object({
+  text: z.string().min(1).max(3000),
+  voice: z.enum(['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']).default('Kore'),
+});
+
+app.post('/api/ria/tts', async (req: Request, res: Response) => {
+  const parsed = TtsSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid TTS request payload.' });
+    return;
+  }
+  if (!process.env.GEMINI_API_KEY) {
+    res.status(503).json({ error: 'GEMINI_API_KEY is not configured.' });
+    return;
+  }
+  const startedAt = Date.now();
+  try {
+    const interaction = await audioAi.interactions.create({
+      model: 'gemini-3.8-flash-lite-tts',
+      input: [
+        {
+          type: 'text',
+          text: parsed.data.text,
+          annotations: [{ type: 'speech_metadata', style: 'Clear, natural, articulate assistant voice' }],
+        },
+      ],
+      response_format: { type: 'audio' },
+      generation_config: {
+        speech_config: [{ language: 'en-US', voice: parsed.data.voice }],
+      },
+      store: false,
+    });
+    const audio = interaction.output_audio;
+    if (!audio?.data) {
+      res.status(502).json({ error: 'No audio data returned by TTS model.' });
+      return;
+    }
+    const inputTokens = estimateTokens(parsed.data.text);
+    const outputTokens = Math.max(40, Math.ceil(audio.data.length / 800));
+    res.json({
+      audioDataUrl: `data:${audio.mime_type || 'audio/wav'};base64,${audio.data}`,
+      model: 'gemini-3.8-flash-lite-tts',
+      tokens: { input: inputTokens, output: outputTokens, thinking: 0, total: inputTokens + outputTokens },
+      costUsd: calcCost('gemini-3.8-flash-lite-tts', inputTokens, outputTokens, 0),
+      latencyMs: Date.now() - startedAt,
+    });
+  } catch (err) {
+    const { status, message } = formatInteractionError(err);
+    res.status(status).json({ error: message });
+  }
+});
+
+// ---------- Vector Visual / SVG Artwork Synthesis ----------
+const VisualSchema = z.object({
+  prompt: z.string().min(2).max(1200),
+});
+
+app.post('/api/ria/visual', async (req: Request, res: Response) => {
+  const parsed = VisualSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid visual prompt.' });
+    return;
+  }
+  if (!process.env.GEMINI_API_KEY) {
+    res.status(503).json({ error: 'GEMINI_API_KEY is not configured.' });
+    return;
+  }
+  const startedAt = Date.now();
+  try {
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      input: `Create a clean, crisp, self-contained SVG illustration (viewBox="0 0 800 500") representing: "${parsed.data.prompt}". Use refined gradients, balanced geometric shapes, clean typography if helpful, and zero external images or scripts.`,
+      system_instruction: 'Return valid JSON matching the requested schema. Do NOT include <script>, onload, onclick, or external href attributes inside the SVG.',
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            title: { type: 'string' },
+            description: { type: 'string' },
+            svg: { type: 'string' },
+          },
+          required: ['title', 'description', 'svg'],
+        },
+      },
+      store: false,
+    });
+    const raw = JSON.parse((interaction.output_text || '{}').trim()) as { title?: string; description?: string; svg?: string };
+    // Strip any unsafe script/event handlers from SVG defensively
+    const cleanSvg = (raw.svg || '')
+      .replace(/<script[\s\S]*?<\/script>/gi, '')
+      .replace(/on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+      .replace(/javascript:/gi, '');
+
+    if (!cleanSvg.includes('<svg')) {
+      res.status(502).json({ error: 'Model did not return valid SVG markup.' });
+      return;
+    }
+
+    const inputTokens = estimateTokens(parsed.data.prompt);
+    const outputTokens = estimateTokens(cleanSvg);
+    res.json({
+      title: raw.title || 'Generated Visual',
+      description: raw.description || parsed.data.prompt,
+      svg: cleanSvg,
+      model: 'gemini-helium',
+      tokens: { input: inputTokens, output: outputTokens, thinking: 0, total: inputTokens + outputTokens },
+      costUsd: calcCost('gemini-helium', inputTokens, outputTokens, 0),
+      latencyMs: Date.now() - startedAt,
+    });
+  } catch (err) {
+    const { status, message } = formatInteractionError(err);
+    res.status(status).json({ error: message });
+  }
+});
+
+// ---------- Developer API Key Registry (hashed keys only) ----------
+const RegisterKeySchema = z.object({
+  keyHash: z.string().regex(/^[a-f0-9]{64}$/),
+  keyPrefix: z.string().min(4).max(24),
+  ownerId: z.string().min(1).max(128),
+  rpmLimit: z.number().min(1).max(10000),
+  tpmLimit: z.number().min(100).max(10000000),
+  dailyTokenLimit: z.number().min(1000).max(500000000),
+  status: z.enum(['active', 'revoked']).default('active'),
+});
+
+app.post('/api/keys/register', (req: Request, res: Response) => {
+  const parsed = RegisterKeySchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid key registration payload.' });
+    return;
+  }
+  const existing = apiKeyRegistry.get(parsed.data.keyHash);
+  apiKeyRegistry.set(parsed.data.keyHash, {
+    ...parsed.data,
+    requestTimestamps: existing?.requestTimestamps ?? [],
+    tokenBuckets: existing?.tokenBuckets ?? [],
+  });
+  savePersistedKeys();
+  res.json({ ok: true });
+});
+
+app.delete('/api/keys/:keyHash', (req: Request, res: Response) => {
+  const keyHash = String(req.params.keyHash || '');
+  if (!/^[a-f0-9]{64}$/.test(keyHash)) {
+    res.status(400).json({ error: 'Invalid key hash.' });
+    return;
+  }
+  const existing = apiKeyRegistry.get(keyHash);
+  if (existing) {
+    existing.status = 'revoked';
+    savePersistedKeys();
+  }
+  res.json({ ok: true });
+});
+
+// ---------- Server-Synced ria-core Brain Registry ----------
+interface ServerBrainSnapshot {
+  version: string;
+  knowledge: Array<{ intent: string; prompt: string; response: string }>;
+  updatedAt: number;
+}
+let serverBrain: ServerBrainSnapshot | null = null;
+
+interface ServerPictureSample {
+  id: string;
+  title: string;
+  tags: string;
+  svg: string;
+  css: string;
+  description: string;
+}
+let serverPictures: ServerPictureSample[] = [];
+
+function serverSanitizeSvg(raw: string): string {
+  return raw
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<foreignObject[\s\S]*?<\/foreignObject>/gi, '')
+    .replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/javascript:/gi, '')
+    .trim();
+}
+
+function serverMatchPicture(prompt: string): ServerPictureSample | null {
+  if (serverPictures.length === 0) return null;
+  const stop = new Set(['draw', 'create', 'generate', 'make', 'render', 'show', 'me', 'an', 'a', 'the', 'image', 'visual', 'svg', 'diagram', 'illustration', 'picture', 'art', 'of']);
+  const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(Boolean);
+  const qTokens = norm(prompt).filter((t) => !stop.has(t));
+  if (qTokens.length === 0) return null;
+  const qSet = new Set(qTokens);
+  let best: { pic: ServerPictureSample; score: number } | null = null;
+  for (const pic of serverPictures) {
+    const dTokens = norm(`${pic.title} ${pic.tags} ${pic.description}`);
+    if (dTokens.length === 0) continue;
+    const dSet = new Set(dTokens);
+    let hits = 0;
+    qSet.forEach((t) => {
+      if (dSet.has(t) || dTokens.some((dt) => dt.length >= 3 && (dt.includes(t) || t.includes(dt)))) hits++;
+    });
+    const bonus = prompt.toLowerCase().includes(pic.title.toLowerCase()) && pic.title.length >= 3 ? 0.35 : 0;
+    const score = hits / Math.max(1, qSet.size) + bonus;
+    if (score >= 0.45 && (!best || score > best.score)) best = { pic, score };
+  }
+  return best ? best.pic : null;
+}
+
+function scoreLocalTokens(query: string, doc: string): number {
+  const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(Boolean);
+  const qSet = new Set(norm(query));
+  const dSet = new Set(norm(doc));
+  if (qSet.size === 0 || dSet.size === 0) return 0;
+  let hits = 0;
+  qSet.forEach((t) => {
+    if (dSet.has(t)) hits++;
+  });
+  return hits / Math.sqrt(qSet.size * dSet.size);
+}
+
+app.post('/api/brain/sync', (req: Request, res: Response) => {
+  const body = req.body as { version?: string; knowledge?: Array<{ intent?: string; prompt?: string; response?: string }> };
+  if (!body || typeof body.version !== 'string' || !Array.isArray(body.knowledge)) {
+    res.status(400).json({ error: 'Invalid brain sync payload.' });
+    return;
+  }
+  serverBrain = {
+    version: body.version.slice(0, 32),
+    knowledge: body.knowledge.slice(0, 250).map((k) => ({
+      intent: String(k.intent || 'general').slice(0, 64),
+      prompt: String(k.prompt || '').slice(0, 600),
+      response: String(k.response || '').slice(0, 4000),
+    })),
+    updatedAt: Date.now(),
+  };
+  res.json({ ok: true, version: serverBrain.version, knowledgeCount: serverBrain.knowledge.length });
+});
+
+app.post('/api/brain/pictures-sync', (req: Request, res: Response) => {
+  const body = req.body as { pictures?: Array<Partial<ServerPictureSample>> };
+  if (!body || !Array.isArray(body.pictures)) {
+    res.status(400).json({ error: 'Invalid pictures sync payload.' });
+    return;
+  }
+  serverPictures = body.pictures.slice(0, 100).map((p, idx) => ({
+    id: String(p.id || `pic_${idx}`).slice(0, 128),
+    title: String(p.title || 'Untitled').slice(0, 120),
+    tags: String(p.tags || '').slice(0, 500),
+    svg: serverSanitizeSvg(String(p.svg || '')).slice(0, 250000),
+    css: String(p.css || '').slice(0, 350000),
+    description: String(p.description || '').slice(0, 400),
+  })).filter((p) => p.svg.includes('<svg'));
+  res.json({ ok: true, count: serverPictures.length });
+});
+
+app.get('/api/brain/status', (_req: Request, res: Response) => {
+  res.json({
+    deployed: Boolean(serverBrain),
+    version: serverBrain?.version || null,
+    knowledgeCount: serverBrain?.knowledge.length || 0,
+    pictureCount: serverPictures.length,
+  });
+});
+
+// Safe arithmetic helper for Cloud Brain (no eval/Function)
+function serverSafeEvalArithmetic(expr: string): number | null {
+  const cleaned = expr.replace(/\s+/g, '');
+  if (!cleaned || !/^[0-9+\-*/().]+$/.test(cleaned) || !/[+\-*/]/.test(cleaned)) return null;
+  try {
+    const tokens = cleaned.match(/\d+(?:\.\d+)?|[+\-*/()]/g);
+    if (!tokens) return null;
+    const out: Array<number | string> = [];
+    const ops: string[] = [];
+    const prec: Record<string, number> = { '+': 1, '-': 1, '*': 2, '/': 2 };
+    for (const t of tokens) {
+      if (/^\d/.test(t)) out.push(parseFloat(t));
+      else if (t === '(') ops.push(t);
+      else if (t === ')') {
+        while (ops.length && ops[ops.length - 1] !== '(') out.push(ops.pop()!);
+        ops.pop();
+      } else {
+        while (ops.length && prec[ops[ops.length - 1]] >= prec[t]) out.push(ops.pop()!);
+        ops.push(t);
+      }
+    }
+    while (ops.length) out.push(ops.pop()!);
+    const stack: number[] = [];
+    for (const t of out) {
+      if (typeof t === 'number') stack.push(t);
+      else {
+        const b = stack.pop();
+        const a = stack.pop();
+        if (a === undefined || b === undefined) return null;
+        if (t === '+') stack.push(a + b);
+        else if (t === '-') stack.push(a - b);
+        else if (t === '*') stack.push(a * b);
+        else if (t === '/') stack.push(b === 0 ? NaN : a / b);
+      }
+    }
+    return stack.length === 1 && Number.isFinite(stack[0]) ? stack[0] : null;
+  } catch {
+    return null;
+  }
+}
+
+const BrainChatSchema = z.object({
+  message: z.string().min(1).max(20000),
+  history: z
+    .array(
+      z.object({
+        role: z.enum(['user', 'assistant']),
+        content: z.string().max(12000),
+      })
+    )
+    .max(40)
+    .optional(),
+  memories: z
+    .array(
+      z.object({
+        title: z.string().max(160),
+        content: z.string().max(4000),
+      })
+    )
+    .max(20)
+    .optional(),
+  attachments: z
+    .array(
+      z.object({
+        name: z.string().max(200),
+        mimeType: z.string().max(120),
+        size: z.number().max(20_000_000).optional(),
+        textContent: z.string().max(40000).optional(),
+      })
+    )
+    .max(5)
+    .optional(),
+});
+
+// Lightweight Cloud Brain inference (no browser model download required)
+app.post('/api/brain/chat', (req: Request, res: Response) => {
+  const parsed = BrainChatSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid cloud brain request payload.' });
+    return;
+  }
+  const startedAt = Date.now();
+  const { message, history = [], memories = [], attachments = [] } = parsed.data;
+  const chatHistory: ChatTurn[] = history.map((h) => ({ role: h.role, content: h.content }));
+  const modelName = serverBrain ? `ria-core-v${serverBrain.version}` : 'ria-core-cloud';
+  const thoughts: string[] = [
+    `Cloud Brain: ${modelName} (0 bytes downloaded to browser) · History: ${chatHistory.length} turn(s)`,
+  ];
+
+  // 1. Safe arithmetic
+  const strippedMath = message.replace(/^(?:what is|calculate|compute|solve|=)\s+/i, '').replace(/\?$/, '').trim();
+  const mathVal = serverSafeEvalArithmetic(strippedMath);
+  if (mathVal !== null) {
+    const text = `**Result:** \`${mathVal}\`\n\nComputed natively by ria Cloud Brain from \`${strippedMath}\`.`;
+    const input = estimateTokens(message);
+    const output = estimateTokens(text);
+    thoughts.push(`Evaluated arithmetic: ${strippedMath} = ${mathVal}`);
+    res.json({
+      text,
+      model: modelName,
+      thinkingSummary: thoughts.join('\n'),
+      generatedFiles: [],
+      tokens: { input, output, thinking: 8, total: input + output + 8 },
+      latencyMs: Math.max(1, Date.now() - startedAt),
+    });
+    return;
+  }
+
+  // 2. Attachment inspection
+  const parts: string[] = [];
+  if (attachments.length > 0) {
+    thoughts.push(`Inspected ${attachments.length} attachment(s) on Cloud Brain.`);
+    const notes = attachments.map((a) =>
+      a.textContent
+        ? `- **${a.name}** (${a.textContent.split('\n').length} lines)\n  Preview: \`${a.textContent.slice(0, 160).replace(/\n/g, ' ')}\``
+        : `- **${a.name}** (${a.mimeType}, ${((a.size || 0) / 1024).toFixed(1)} KB)`
+    );
+    parts.push(`### Attachment Inspection\n${notes.join('\n')}`);
+  }
+
+  // 3. Multi-turn conversation memory recall (e.g. "I am in the kitchen" -> "where am I?")
+  if (attachments.length === 0) {
+    const multiTurn = resolveMultiTurnResponse(message, chatHistory);
+    if (multiTurn) {
+      thoughts.push(multiTurn.reason);
+      const input = estimateTokens(message + chatHistory.slice(-6).map((h) => h.content).join(' '));
+      const output = estimateTokens(multiTurn.reply);
+      const thinking = estimateTokens(thoughts.join(' '));
+      res.json({
+        text: multiTurn.reply,
+        model: modelName,
+        thinkingSummary: thoughts.join('\n'),
+        generatedFiles: [],
+        tokens: { input, output, thinking, total: input + output + thinking },
+        latencyMs: Math.max(1, Date.now() - startedAt),
+      });
+      return;
+    }
+  }
+
+  // 3b. Visual / picture lookup against trained pictures
+  let visualSvg: { title: string; svg: string; description: string; css?: string } | undefined;
+  if (/(draw|create|generate|make|render|show)\s+(an?\s+)?(image|visual|svg|diagram|illustration|picture|art)/i.test(message)) {
+    const matched = serverMatchPicture(message);
+    if (matched) {
+      visualSvg = {
+        title: matched.title,
+        svg: matched.svg,
+        description: matched.description || `Matched trained picture (${matched.tags || matched.title}).`,
+        css: matched.css || undefined,
+      };
+      thoughts.push(`Matched trained picture "${matched.title}" from Cloud Brain picture collection.`);
+      parts.push(`Here is the trained visual **${matched.title}**. Download it as SVG, PNG, or copy its CSS below.`);
+    }
+  }
+
+  // 4. Contextual retrieval across memories + synced cloud brain knowledge
+  const contextualQuery = buildContextualQuery(message, chatHistory);
+  if (contextualQuery !== message) {
+    thoughts.push('Expanded short follow-up using recent conversation turns.');
+  }
+
+  const bestMem = memories
+    .map((m) => ({ m, score: scoreLocalTokens(contextualQuery, `${m.title} ${m.content}`) }))
+    .sort((a, b) => b.score - a.score)[0];
+
+  const bestKnow = serverBrain
+    ? serverBrain.knowledge
+        .map((k) => ({ k, score: scoreLocalTokens(contextualQuery, `${k.prompt} ${k.intent} ${k.response.slice(0, 200)}`) }))
+        .sort((a, b) => b.score - a.score)[0]
+    : undefined;
+
+  if (!visualSvg) {
+    if (bestMem && bestMem.score >= 0.28 && (!bestKnow || bestMem.score >= bestKnow.score)) {
+      thoughts.push(`Matched user memory "${bestMem.m.title}" (score ${bestMem.score.toFixed(2)}).`);
+      parts.push(`${bestMem.m.content}\n\n*Retrieved from your memory (${bestMem.m.title}).*`);
+    } else if (bestKnow && bestKnow.score >= 0.16) {
+      thoughts.push(`Matched cloud brain "${bestKnow.k.intent}" (score ${bestKnow.score.toFixed(2)}).`);
+      parts.push(bestKnow.k.response);
+    } else if (parts.length === 0) {
+      if (!serverBrain || serverBrain.knowledge.length === 0) {
+        parts.push(
+          `I'm running on **ria Cloud Brain** (keeping your browser lightweight with zero model download). I can remember facts you share in this chat—try telling me *"I am in the kitchen"* and then ask *"where am I?"*.\n\n` +
+            `No trained checkpoint has been synced to the cloud server yet. Admin can deploy a checkpoint in **Brain & Training**, or download a model in **Source & Offline**.`
+        );
+      } else {
+        parts.push(
+          `I have not been trained directly on "${message.slice(0, 80)}" yet. Click **Thumbs Up / Down** below to send feedback to the Admin **Learning Queue**, or keep chatting—I track facts across turns inside each conversation.`
+        );
+      }
+    }
+  }
+
+  const text = parts.join('\n\n');
+  const input = estimateTokens(message + chatHistory.slice(-4).map((h) => h.content).join(' '));
+  const output = estimateTokens(text);
+  const thinking = estimateTokens(thoughts.join(' '));
+  res.json({
+    text,
+    model: modelName,
+    thinkingSummary: thoughts.join('\n'),
+    generatedFiles: [],
+    visualSvg,
+    tokens: { input, output, thinking, total: input + output + thinking },
+    latencyMs: Math.max(1, Date.now() - startedAt),
+  });
+});
+
+// ---------- OpenAI-Compatible External REST API (/api/v1/*) ----------
+app.use('/api/v1', (req: Request, res: Response, next) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+  next();
+});
+
+function getAvailableV1Models() {
+  const created = Math.floor(Date.now() / 1000);
+  const models = [
+    { id: 'ria-core', object: 'model', created, owned_by: 'ria' },
+    { id: 'ria-1-fast', object: 'model', created, owned_by: 'ria' },
+    { id: 'ria-1-lite', object: 'model', created, owned_by: 'ria' },
+  ];
+  if (serverBrain?.version) {
+    models.push({ id: `ria-core-v${serverBrain.version}`, object: 'model', created, owned_by: 'ria' });
+  }
+  return models;
+}
+
+app.get('/api/v1/models', (_req: Request, res: Response) => {
+  res.json({
+    object: 'list',
+    data: getAvailableV1Models(),
+  });
+});
+
+app.get('/api/v1/models/:model', (req: Request, res: Response) => {
+  const requested = String(req.params.model || '');
+  const found = getAvailableV1Models().find((m) => m.id === requested);
+  if (!found) {
+    res.status(404).json({ error: { message: `Model "${requested}" not found.`, type: 'invalid_request_error' } });
+    return;
+  }
+  res.json(found);
+});
+
+const V1ContentPartSchema = z.union([
+  z.string(),
+  z.array(
+    z.object({
+      type: z.string(),
+      text: z.string().optional(),
+    })
+  ),
+]);
+
+const V1ChatSchema = z
+  .object({
+    model: z.string().default('ria-core'),
+    messages: z
+      .array(
+        z.object({
+          role: z.enum(['system', 'user', 'assistant', 'developer', 'tool']),
+          content: V1ContentPartSchema.nullable().optional(),
+        })
+      )
+      .min(1)
+      .max(60),
+    stream: z.boolean().optional(),
+    thinking_level: z.enum(['minimal', 'low', 'medium', 'high']).optional(),
+    web_search: z.boolean().optional(),
+  })
+  .passthrough();
+
+function extractMessageText(content: string | Array<{ type: string; text?: string }> | null | undefined): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .filter((p) => p && typeof p.text === 'string')
+      .map((p) => p.text!)
+      .join('\n');
+  }
+  return '';
+}
+
+function sendOpenAiCompletion(
+  res: Response,
+  opts: {
+    id: string;
+    model: string;
+    content: string;
+    stream?: boolean;
+    promptTokens: number;
+    outputTokens: number;
+    riaMeta: Record<string, unknown>;
+  }
+) {
+  const created = Math.floor(Date.now() / 1000);
+  if (opts.stream) {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    const chunk1 = {
+      id: opts.id,
+      object: 'chat.completion.chunk',
+      created,
+      model: opts.model,
+      choices: [{ index: 0, delta: { role: 'assistant', content: opts.content }, finish_reason: null }],
+    };
+    const chunk2 = {
+      id: opts.id,
+      object: 'chat.completion.chunk',
+      created,
+      model: opts.model,
+      choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+    };
+    res.write(`data: ${JSON.stringify(chunk1)}\n\n`);
+    res.write(`data: ${JSON.stringify(chunk2)}\n\n`);
+    res.write('data: [DONE]\n\n');
+    res.end();
+    return;
+  }
+  res.json({
+    id: opts.id,
+    object: 'chat.completion',
+    created,
+    model: opts.model,
+    choices: [{ index: 0, message: { role: 'assistant', content: opts.content }, finish_reason: 'stop' }],
+    usage: {
+      prompt_tokens: opts.promptTokens,
+      completion_tokens: opts.outputTokens,
+      total_tokens: opts.promptTokens + opts.outputTokens,
+    },
+    ria_meta: opts.riaMeta,
+  });
+}
+
+app.post('/api/v1/chat/completions', async (req: Request, res: Response) => {
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ria_live_')) {
+    res.status(401).json({ error: { message: 'Missing or invalid Bearer API key. Expected format: Bearer ria_live_...', type: 'auth_error' } });
+    return;
+  }
+  const rawKey = authHeader.slice('Bearer '.length).trim();
+  const keyHash = sha256Hex(rawKey);
+  const reg = apiKeyRegistry.get(keyHash);
+
+  if (!reg) {
+    res.status(401).json({ error: { message: 'API key not registered on this server yet. Open the ria app while signed in to sync your active keys.', type: 'auth_error' } });
+    return;
+  }
+  if (reg.status !== 'active') {
+    res.status(403).json({ error: { message: 'API key has been revoked.', type: 'auth_error' } });
+    return;
+  }
+
+  const parsed = V1ChatSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: { message: 'Invalid request body.', type: 'invalid_request_error' } });
+    return;
+  }
+
+  const normalizedMessages = parsed.data.messages.map((m) => ({
+    role: m.role === 'developer' ? 'system' : m.role === 'tool' ? 'user' : m.role,
+    content: extractMessageText(m.content),
+  }));
+
+  const promptText = normalizedMessages.map((m) => m.content).join('\n');
+  const estPrompt = estimateTokens(promptText);
+  const rateCheck = checkAndConsumeRateLimit(reg, estPrompt);
+  if (!rateCheck.allowed) {
+    res.status(429).json({
+      error: { message: rateCheck.reason, type: 'rate_limit_error' },
+      ria_meta: { key_prefix: reg.keyPrefix, rpm_limit: reg.rpmLimit, tpm_limit: reg.tpmLimit },
+    });
+    return;
+  }
+
+  const startedAt = Date.now();
+  const reqId = `chatcmpl_${crypto.randomBytes(8).toString('hex')}`;
+  const modelName = parsed.data.model || 'ria-core';
+
+  // Serve directly from ria's own synced brain with multi-turn context (zero external Gemini dependency)
+  if (modelName === 'ria-core' || modelName.startsWith('ria-core')) {
+    const lastUserIdx = [...normalizedMessages].map((m) => m.role).lastIndexOf('user');
+    const lastUser = lastUserIdx >= 0 ? normalizedMessages[lastUserIdx].content : '';
+    const historyTurns: ChatTurn[] = normalizedMessages
+      .slice(0, Math.max(0, lastUserIdx))
+      .filter((m): m is { role: 'user' | 'assistant'; content: string } => m.role !== 'system');
+
+    const multiTurn = resolveMultiTurnResponse(lastUser, historyTurns);
+    let content = '';
+    if (multiTurn) {
+      content = multiTurn.reply;
+    } else if (!serverBrain || serverBrain.knowledge.length === 0) {
+      content = 'Hello from ria-core! Train and deploy a checkpoint in Brain & Training to unlock custom knowledge.';
+    } else {
+      const contextual = buildContextualQuery(lastUser, historyTurns);
+      const scored = serverBrain.knowledge
+        .map((k) => ({ k, score: scoreLocalTokens(contextual, `${k.prompt} ${k.intent} ${k.response.slice(0, 180)}`) }))
+        .sort((a, b) => b.score - a.score);
+      if (scored[0] && scored[0].score > 0.14) {
+        content = scored[0].k.response;
+      } else {
+        content = `ria-core v${serverBrain.version} has not been trained directly on "${lastUser.slice(0, 80)}". Train a matching example in Brain & Training to improve coverage.`;
+      }
+    }
+    const outputTokens = estimateTokens(content);
+    const costUsd = Number(((estPrompt / 1_000_000) * 0.08 + (outputTokens / 1_000_000) * 0.16).toFixed(6));
+    sendOpenAiCompletion(res, {
+      id: reqId,
+      model: modelName,
+      content,
+      stream: parsed.data.stream,
+      promptTokens: estPrompt,
+      outputTokens,
+      riaMeta: {
+        key_prefix: reg.keyPrefix,
+        upstream_model: serverBrain ? `ria-core-v${serverBrain.version}` : 'ria-core-untrained',
+        latency_ms: Math.max(1, Date.now() - startedAt),
+        cost_usd: costUsd,
+        rate_limit_remaining_rpm: rateCheck.remainingRpm,
+      },
+    });
+    return;
+  }
+
+  if (!process.env.GEMINI_API_KEY) {
+    res.status(503).json({ error: { message: 'Optional external web model requires GEMINI_API_KEY. Use model "ria-core" for ria\'s own brain.', type: 'server_error' } });
+    return;
+  }
+
+  const upstreamModel = modelName === 'ria-1-lite' ? 'gemini-3.5-flash-lite' : 'gemini-helium';
+  const systemMsg = normalizedMessages.find((m) => m.role === 'system')?.content;
+  const nonSystem = normalizedMessages.filter((m) => m.role !== 'system');
+  const inputSteps = nonSystem.map((m) => ({
+    type: m.role === 'user' ? 'user_input' : 'model_output',
+    content: [{ type: 'text', text: m.content || ' ' }],
+  }));
+
+  try {
+    const payload: Record<string, unknown> = {
+      model: upstreamModel,
+      input: inputSteps,
+      system_instruction: systemMsg || 'You are ria, accessed via the ria Developer REST API.',
+      generation_config: {
+        thinking_level: parsed.data.thinking_level || 'low',
+      },
+      store: false,
+    };
+    if (parsed.data.web_search) {
+      payload.tools = [{ type: 'google_search' }];
+    }
+    const interaction = await ai.interactions.create(payload as never);
+    const content = interaction.output_text || '';
+    const latencyMs = Date.now() - startedAt;
+    const outputTokens = estimateTokens(content);
+    const costUsd = calcCost(upstreamModel, estPrompt, outputTokens, 0);
+
+    sendOpenAiCompletion(res, {
+      id: reqId,
+      model: modelName,
+      content,
+      stream: parsed.data.stream,
+      promptTokens: estPrompt,
+      outputTokens,
+      riaMeta: {
+        key_prefix: reg.keyPrefix,
+        upstream_model: upstreamModel,
+        latency_ms: latencyMs,
+        cost_usd: costUsd,
+        rate_limit_remaining_rpm: rateCheck.remainingRpm,
+      },
+    });
+  } catch (err) {
+    const { status, message } = formatInteractionError(err);
+    res.status(status).json({ error: { message, type: 'upstream_error' } });
+  }
+});
+
+// ---------- Paystack Billing Integration ----------
+const PaystackInitSchema = z.object({
+  email: z.string().email().max(200),
+  amountNgn: z.number().min(100).max(50_000_000),
+  planId: z.enum(['starter', 'developer', 'scale', 'enterprise', 'topup']),
+  tokensCredited: z.number().min(1000).max(1_000_000_000),
+  reference: z.string().regex(/^[a-zA-Z0-9_-]{6,100}$/).optional(),
+});
+
+app.post('/api/paystack/initialize', async (req: Request, res: Response) => {
+  const parsed = PaystackInitSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid Paystack checkout payload.' });
+    return;
+  }
+
+  const reference = parsed.data.reference || `ria_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  const secretKey = process.env.PAYSTACK_SECRET_KEY;
+
+  if (!secretKey) {
+    res.json({
+      configured: false,
+      reference,
+      amountNgn: parsed.data.amountNgn,
+      message: 'PAYSTACK_SECRET_KEY is not configured in server secrets. Transaction recorded as pending checkout.',
+    });
+    return;
+  }
+
+  try {
+    const response = await fetch('https://api.paystack.co/transaction/initialize', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${secretKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        email: parsed.data.email,
+        amount: Math.round(parsed.data.amountNgn * 100), // Paystack expects kobo
+        currency: 'NGN',
+        reference,
+        metadata: {
+          planId: parsed.data.planId,
+          tokensCredited: parsed.data.tokensCredited,
+        },
+      }),
+    });
+    const data = (await response.json()) as {
+      status?: boolean;
+      message?: string;
+      data?: { authorization_url?: string; access_code?: string; reference?: string };
+    };
+    if (!response.ok || !data.status) {
+      res.status(502).json({ error: data.message || 'Paystack rejected initialization.' });
+      return;
+    }
+    res.json({
+      configured: true,
+      reference: data.data?.reference || reference,
+      authorization_url: data.data?.authorization_url,
+      access_code: data.data?.access_code,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Paystack request failed.' });
+  }
+});
+
+app.get('/api/paystack/verify/:reference', async (req: Request, res: Response) => {
+  const reference = String(req.params.reference || '');
+  if (!/^[a-zA-Z0-9_-]{6,100}$/.test(reference)) {
+    res.status(400).json({ error: 'Invalid transaction reference.' });
+    return;
+  }
+  const secretKey = process.env.PAYSTACK_SECRET_KEY;
+  if (!secretKey) {
+    res.json({
+      configured: false,
+      verified: false,
+      status: 'pending',
+      message: 'Add PAYSTACK_SECRET_KEY in Settings > Secrets to verify live Paystack payments.',
+    });
+    return;
+  }
+  try {
+    const response = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, {
+      headers: { Authorization: `Bearer ${secretKey}` },
+    });
+    const data = (await response.json()) as {
+      status?: boolean;
+      data?: { status?: string; channel?: string; amount?: number; reference?: string };
+    };
+    const txStatus = data.data?.status;
+    res.json({
+      configured: true,
+      verified: txStatus === 'success',
+      status: txStatus === 'success' ? 'success' : txStatus === 'failed' ? 'failed' : 'pending',
+      channel: data.data?.channel || 'card',
+      amountNgn: (data.data?.amount || 0) / 100,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Paystack verification failed.' });
+  }
+});
+
+// ---------- Vite / Static Serving ----------
+async function startServer() {
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      const indexFile = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexFile)) {
+        res.sendFile(indexFile);
+      } else {
+        res.status(404).send('Build output missing. Run npm run build.');
+      }
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`ria server running on http://localhost:${PORT}`);
+  });
+}
+
+startServer();

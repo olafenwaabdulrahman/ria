@@ -1,0 +1,162 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  }
+
+  html {
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+
+  code, pre, .font-mono {
+    font-family: var(--font-mono);
+  }
+
+  body {
+    @apply bg-[#F7F8FA] text-slate-900 dark:bg-[#0B0F17] dark:text-slate-100;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Official Google Sign-In Material button styling */
+.gsi-material-button {
+  user-select: none;
+  background-color: #ffffff;
+  border: 1px solid #d1d5db;
+  border-radius: 8px;
+  box-sizing: border-box;
+  color: #1f2937;
+  cursor: pointer;
+  font-family: var(--font-sans);
+  font-size: 14px;
+  font-weight: 500;
+  height: 44px;
+  letter-spacing: 0.01em;
+  outline: none;
+  padding: 0 18px;
+  position: relative;
+  text-align: center;
+  transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.gsi-material-button:hover {
+  background-color: #f8fafc;
+  border-color: #94a3b8;
+}
+
+.gsi-material-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.gsi-material-button-content-wrapper {
+  align-items: center;
+  display: flex;
+  flex-direction: row;
+  justify-content: center;
+  gap: 10px;
+}
+
+.gsi-material-button-icon {
+  height: 18px;
+  width: 18px;
+  flex-shrink: 0;
+}
+
+.dark .gsi-material-button {
+  background-color: #131b2b;
+  border-color: #2c3a52;
+  color: #f1f5f9;
+}
+
+.dark .gsi-material-button:hover {
+  background-color: #1a2438;
+  border-color: #475569;
+}
+
+/* Prose formatting inside safe react-markdown output */
+.ria-prose {
+  font-size: 14.5px;
+  line-height: 1.65;
+}
+.ria-prose p {
+  margin-bottom: 0.7rem;
+}
+.ria-prose p:last-child {
+  margin-bottom: 0;
+}
+.ria-prose ul, .ria-prose ol {
+  margin: 0.5rem 0 0.75rem 1.25rem;
+}
+.ria-prose ul {
+  list-style-type: disc;
+}
+.ria-prose ol {
+  list-style-type: decimal;
+}
+.ria-prose li {
+  margin-bottom: 0.25rem;
+}
+.ria-prose h1, .ria-prose h2, .ria-prose h3 {
+  font-family: var(--font-display);
+  font-weight: 600;
+  margin: 1rem 0 0.4rem;
+}
+.ria-prose h1 { font-size: 1.25rem; }
+.ria-prose h2 { font-size: 1.1rem; }
+.ria-prose h3 { font-size: 0.98rem; }
+.ria-prose pre {
+  background: #0f172a;
+  color: #e2e8f0;
+  border-radius: 8px;
+  padding: 12px 14px;
+  overflow-x: auto;
+  font-size: 12.5px;
+  line-height: 1.55;
+  margin: 0.65rem 0;
+}
+.ria-prose code:not(pre code) {
+  background: rgba(100, 116, 139, 0.14);
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 0.875em;
+}
+.ria-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.75rem 0;
+  font-size: 13px;
+}
+.ria-prose th, .ria-prose td {
+  border: 1px solid rgba(100, 116, 139, 0.25);
+  padding: 6px 10px;
+  text-align: left;
+}
+.ria-prose th {
+  font-weight: 600;
+  background: rgba(100, 116, 139, 0.08);
+}
+.ria-prose a {
+  color: #2563eb;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.dark .ria-prose a {
+  color: #60a5fa;
+}

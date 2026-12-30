@@ -1,0 +1,476 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global default deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function incoming() {
+      return request.resource.data;
+    }
+    function existing() {
+      return resource.data;
+    }
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+    function isOwnerUid(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'mulikatolafenwa822@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+    function isBoundedString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // Validation Blueprints (verbatim bounds from firebase-blueprint.json)
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'planId', 'monthlyTokenLimit', 'tokensUsed', 'creditBalanceUsd', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'planId', 'monthlyTokenLimit', 'tokensUsed', 'creditBalanceUsd', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && isBoundedString(data.email, 3, 200)
+        && isBoundedString(data.displayName, 1, 120)
+        && (!('photoURL' in data) || isBoundedString(data.photoURL, 0, 500))
+        && data.planId in ['starter', 'developer', 'scale', 'enterprise']
+        && data.monthlyTokenLimit is number && data.monthlyTokenLimit >= 0 && data.monthlyTokenLimit <= 1000000000
+        && data.tokensUsed is number && data.tokensUsed >= 0 && data.tokensUsed <= 1000000000
+        && data.creditBalanceUsd is number && data.creditBalanceUsd >= 0 && data.creditBalanceUsd <= 1000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidConversation(data) {
+      return data.keys().hasAll(['ownerId', 'title', 'mode', 'thinkingLevel', 'model', 'messageCount', 'tokenCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'mode', 'thinkingLevel', 'model', 'messageCount', 'tokenCount', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isBoundedString(data.title, 1, 160)
+        && data.mode in ['cloud', 'local']
+        && data.thinkingLevel in ['minimal', 'low', 'medium', 'high']
+        && isBoundedString(data.model, 1, 64)
+        && data.messageCount is number && data.messageCount >= 0 && data.messageCount <= 100000
+        && data.tokenCount is number && data.tokenCount >= 0 && data.tokenCount <= 100000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChatMessage(data, conversationId) {
+      return data.keys().hasAll(['ownerId', 'conversationId', 'role', 'content', 'model', 'tokens', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'conversationId', 'role', 'content', 'model', 'thinkingSummary', 'tokens', 'createdAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.conversationId)
+        && data.conversationId == conversationId
+        && data.role in ['user', 'assistant']
+        && isBoundedString(data.content, 1, 32000)
+        && isBoundedString(data.model, 1, 64)
+        && (!('thinkingSummary' in data) || isBoundedString(data.thinkingSummary, 0, 8000))
+        && data.tokens is number && data.tokens >= 0 && data.tokens <= 1000000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidMemoryItem(data) {
+      return data.keys().hasAll(['ownerId', 'title', 'content', 'category', 'sourceType', 'tokenEstimate', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'content', 'category', 'sourceType', 'tokenEstimate', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isBoundedString(data.title, 1, 160)
+        && isBoundedString(data.content, 1, 20000)
+        && data.category in ['fact', 'preference', 'document', 'code', 'contact', 'email']
+        && data.sourceType in ['manual', 'chat', 'file', 'workspace']
+        && data.tokenEstimate is number && data.tokenEstimate >= 0 && data.tokenEstimate <= 100000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidApiKeyRecord(data) {
+      return data.keys().hasAll(['ownerId', 'name', 'keyPrefix', 'keyHash', 'rpmLimit', 'tpmLimit', 'dailyTokenLimit', 'totalRequests', 'totalTokens', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'keyPrefix', 'keyHash', 'rpmLimit', 'tpmLimit', 'dailyTokenLimit', 'totalRequests', 'totalTokens', 'status', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isBoundedString(data.name, 1, 100)
+        && isBoundedString(data.keyPrefix, 4, 24)
+        && isBoundedString(data.keyHash, 32, 128)
+        && data.keyHash.matches('^[a-f0-9]+$')
+        && data.rpmLimit is number && data.rpmLimit >= 1 && data.rpmLimit <= 10000
+        && data.tpmLimit is number && data.tpmLimit >= 100 && data.tpmLimit <= 10000000
+        && data.dailyTokenLimit is number && data.dailyTokenLimit >= 1000 && data.dailyTokenLimit <= 500000000
+        && data.totalRequests is number && data.totalRequests >= 0 && data.totalRequests <= 100000000
+        && data.totalTokens is number && data.totalTokens >= 0 && data.totalTokens <= 10000000000
+        && data.status in ['active', 'revoked']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUsageLog(data) {
+      return data.keys().hasAll(['ownerId', 'source', 'model', 'inputTokens', 'outputTokens', 'thinkingTokens', 'totalTokens', 'costUsd', 'latencyMs', 'status', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'source', 'keyPrefix', 'model', 'inputTokens', 'outputTokens', 'thinkingTokens', 'totalTokens', 'costUsd', 'latencyMs', 'status', 'createdAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.source in ['chat', 'api', 'sandbox', 'audio', 'image', 'local']
+        && (!('keyPrefix' in data) || isBoundedString(data.keyPrefix, 0, 24))
+        && isBoundedString(data.model, 1, 64)
+        && data.inputTokens is number && data.inputTokens >= 0 && data.inputTokens <= 10000000
+        && data.outputTokens is number && data.outputTokens >= 0 && data.outputTokens <= 10000000
+        && data.thinkingTokens is number && data.thinkingTokens >= 0 && data.thinkingTokens <= 10000000
+        && data.totalTokens is number && data.totalTokens >= 0 && data.totalTokens <= 30000000
+        && data.costUsd is number && data.costUsd >= 0 && data.costUsd <= 10000
+        && data.latencyMs is number && data.latencyMs >= 0 && data.latencyMs <= 300000
+        && data.status in ['ok', 'rate_limited', 'error']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidTransaction(data) {
+      return data.keys().hasAll(['ownerId', 'reference', 'amountNgn', 'amountUsd', 'currency', 'planId', 'tokensCredited', 'status', 'channel', 'description', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'reference', 'amountNgn', 'amountUsd', 'currency', 'planId', 'tokensCredited', 'status', 'channel', 'description', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isBoundedString(data.reference, 4, 120)
+        && data.reference.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.amountNgn is number && data.amountNgn >= 0 && data.amountNgn <= 100000000
+        && data.amountUsd is number && data.amountUsd >= 0 && data.amountUsd <= 1000000
+        && data.currency in ['NGN', 'USD']
+        && data.planId in ['starter', 'developer', 'scale', 'enterprise', 'topup']
+        && data.tokensCredited is number && data.tokensCredited >= 0 && data.tokensCredited <= 1000000000
+        && data.status in ['pending', 'success', 'failed']
+        && isBoundedString(data.channel, 1, 40)
+        && isBoundedString(data.description, 1, 200)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSourceRelease(data) {
+      return data.keys().hasAll(['ownerId', 'version', 'license', 'runtime', 'notes', 'fileCount', 'isPublic', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'version', 'license', 'runtime', 'notes', 'fileCount', 'isPublic', 'createdAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isBoundedString(data.version, 1, 32)
+        && isBoundedString(data.license, 1, 32)
+        && isBoundedString(data.runtime, 1, 64)
+        && isBoundedString(data.notes, 1, 2000)
+        && data.fileCount is number && data.fileCount >= 1 && data.fileCount <= 5000
+        && data.isPublic is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidRiaBrainManifest(data) {
+      return data.keys().hasAll(['version', 'architecture', 'epochs', 'finalLoss', 'lossHistory', 'vocabSize', 'parameterCount', 'ngramCount', 'qaCount', 'shardCount', 'trainedBy', 'isPublic', 'notes', 'updatedAt'])
+        && data.keys().hasOnly(['version', 'architecture', 'epochs', 'finalLoss', 'lossHistory', 'vocabSize', 'parameterCount', 'ngramCount', 'qaCount', 'shardCount', 'trainedBy', 'isPublic', 'notes', 'updatedAt'])
+        && isBoundedString(data.version, 1, 32)
+        && isBoundedString(data.architecture, 1, 80)
+        && data.epochs is number && data.epochs >= 1 && data.epochs <= 500
+        && data.finalLoss is number && data.finalLoss >= 0 && data.finalLoss <= 100
+        && isBoundedString(data.lossHistory, 2, 4000)
+        && data.vocabSize is number && data.vocabSize >= 0 && data.vocabSize <= 500000
+        && data.parameterCount is number && data.parameterCount >= 0 && data.parameterCount <= 50000000
+        && data.ngramCount is number && data.ngramCount >= 0 && data.ngramCount <= 5000000
+        && data.qaCount is number && data.qaCount >= 0 && data.qaCount <= 100000
+        && data.shardCount is number && data.shardCount >= 1 && data.shardCount <= 20
+        && isValidId(data.trainedBy)
+        && data.trainedBy == request.auth.uid
+        && data.isPublic is bool
+        && isBoundedString(data.notes, 0, 1000)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRiaBrainShard(data) {
+      return data.keys().hasAll(['version', 'shardIndex', 'payload', 'isPublic', 'updatedAt'])
+        && data.keys().hasOnly(['version', 'shardIndex', 'payload', 'isPublic', 'updatedAt'])
+        && isBoundedString(data.version, 1, 32)
+        && data.shardIndex is number && data.shardIndex >= 0 && data.shardIndex <= 19
+        && isBoundedString(data.payload, 2, 700000)
+        && data.isPublic is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTrainingSample(data) {
+      return data.keys().hasAll(['ownerId', 'kind', 'prompt', 'response', 'intent', 'source', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'kind', 'prompt', 'response', 'intent', 'source', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.kind in ['qa', 'document', 'dialog', 'code']
+        && isBoundedString(data.prompt, 1, 8000)
+        && isBoundedString(data.response, 1, 20000)
+        && isBoundedString(data.intent, 1, 64)
+        && data.source in ['admin', 'usage', 'starter']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLearningQueueItem(data) {
+      return data.keys().hasAll(['submittedBy', 'prompt', 'response', 'feedback', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['submittedBy', 'prompt', 'response', 'feedback', 'status', 'createdAt', 'updatedAt'])
+        && isValidId(data.submittedBy)
+        && isBoundedString(data.prompt, 1, 4000)
+        && isBoundedString(data.response, 1, 12000)
+        && data.feedback in ['positive', 'correction', 'usage']
+        && data.status in ['pending', 'approved', 'rejected']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPictureSample(data) {
+      return data.keys().hasAll(['ownerId', 'title', 'tags', 'svg', 'css', 'description', 'isPublic', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'tags', 'svg', 'css', 'description', 'isPublic', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isBoundedString(data.title, 1, 120)
+        && isBoundedString(data.tags, 0, 500)
+        && isBoundedString(data.svg, 10, 250000)
+        && isBoundedString(data.css, 0, 350000)
+        && isBoundedString(data.description, 0, 400)
+        && data.isPublic is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 1. User profiles (PII strictly owner-only)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwnerUid(userId) || isAdmin());
+      allow list: if false;
+      allow create: if isVerified()
+        && isValidId(userId)
+        && userId == request.auth.uid
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && (isOwnerUid(userId) || isAdmin())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'planId', 'monthlyTokenLimit', 'tokensUsed', 'creditBalanceUsd', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // 2. Conversations & Messages subcollection (Master Gate)
+    match /conversations/{conversationId} {
+      allow get: if isValidId(conversationId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified()
+        && isValidId(conversationId)
+        && isValidConversation(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(conversationId)
+        && isValidConversation(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'mode', 'thinkingLevel', 'model', 'messageCount', 'tokenCount', 'updatedAt']);
+      allow delete: if isVerified() && isValidId(conversationId) && existing().ownerId == request.auth.uid;
+
+      match /messages/{messageId} {
+        allow get: if isValidId(conversationId) && isValidId(messageId) && isSignedIn() && existing().ownerId == request.auth.uid;
+        allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+        allow create: if isVerified()
+          && isValidId(conversationId)
+          && isValidId(messageId)
+          && isValidChatMessage(incoming(), conversationId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/conversations/$(conversationId))
+          && get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid;
+        allow update: if false;
+        allow delete: if isVerified() && isValidId(conversationId) && isValidId(messageId) && existing().ownerId == request.auth.uid;
+      }
+    }
+
+    // 3. Learned memories (personal per-user IndexedDB + Firestore sync)
+    match /memories/{memoryId} {
+      allow get: if isValidId(memoryId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified()
+        && isValidId(memoryId)
+        && isValidMemoryItem(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(memoryId)
+        && isValidMemoryItem(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'category', 'sourceType', 'tokenEstimate', 'updatedAt']);
+      allow delete: if isVerified() && isValidId(memoryId) && existing().ownerId == request.auth.uid;
+    }
+
+    // 4. Developer API keys (SHA-256 hash only)
+    match /apiKeys/{keyId} {
+      allow get: if isValidId(keyId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified()
+        && isValidId(keyId)
+        && isValidApiKeyRecord(incoming())
+        && incoming().status == 'active'
+        && incoming().totalRequests == 0
+        && incoming().totalTokens == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(keyId)
+        && isValidApiKeyRecord(incoming())
+        && (existing().ownerId == request.auth.uid || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().keyHash == existing().keyHash
+        && incoming().keyPrefix == existing().keyPrefix
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (incoming().diff(existing()).affectedKeys().hasOnly(['name', 'rpmLimit', 'tpmLimit', 'dailyTokenLimit', 'updatedAt'])) ||
+          (existing().status == 'active' && incoming().status == 'revoked' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
+          (incoming().diff(existing()).affectedKeys().hasOnly(['totalRequests', 'totalTokens', 'updatedAt']))
+        );
+      allow delete: if isVerified() && isValidId(keyId) && existing().ownerId == request.auth.uid;
+    }
+
+    // 5. Real-time usage metering logs (append-only)
+    match /usageLogs/{logId} {
+      allow get: if isValidId(logId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified()
+        && isValidId(logId)
+        && isValidUsageLog(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // 6. Paystack billing transactions (terminal status locked)
+    match /transactions/{txId} {
+      allow get: if isValidId(txId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified()
+        && isValidId(txId)
+        && isValidTransaction(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(txId)
+        && isValidTransaction(incoming())
+        && (existing().ownerId == request.auth.uid || isAdmin())
+        && existing().status == 'pending'
+        && incoming().ownerId == existing().ownerId
+        && incoming().reference == existing().reference
+        && incoming().amountNgn == existing().amountNgn
+        && incoming().amountUsd == existing().amountUsd
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'channel', 'tokensCredited', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // 7. Public open-source release manifests (zero PII)
+    match /sourceReleases/{releaseId} {
+      allow get: if isValidId(releaseId) && isSignedIn() && (existing().isPublic == true || existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && existing().isPublic == true;
+      allow create: if isVerified()
+        && isValidId(releaseId)
+        && isValidSourceRelease(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isVerified() && isValidId(releaseId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    // 8. Global Cloud-Hosted ria Brain Manifest (Public read for signed-in users, ADMIN-ONLY write)
+    match /riaBrain/{brainId} {
+      allow get: if isValidId(brainId) && isSignedIn() && (existing().isPublic == true || isAdmin());
+      allow list: if isSignedIn() && existing().isPublic == true;
+      allow create, update: if isAdmin()
+        && isValidId(brainId)
+        && isValidRiaBrainManifest(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(brainId);
+    }
+
+    // 9. Global Cloud-Hosted ria Brain Shards (Public read for signed-in users, ADMIN-ONLY write)
+    match /riaBrainShards/{shardId} {
+      allow get: if isValidId(shardId) && isSignedIn() && (existing().isPublic == true || isAdmin());
+      allow list: if isSignedIn() && existing().isPublic == true;
+      allow create, update: if isAdmin()
+        && isValidId(shardId)
+        && isValidRiaBrainShard(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(shardId);
+    }
+
+    // 10. Admin-only curated training corpus
+    match /riaTrainingData/{sampleId} {
+      allow get: if isAdmin() && isValidId(sampleId);
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(sampleId)
+        && isValidTrainingSample(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(sampleId)
+        && isValidTrainingSample(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['kind', 'prompt', 'response', 'intent', 'source', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(sampleId);
+    }
+
+    // 11. Usage learning queue (verified users submit pending entries; ONLY Admin reviews/approves)
+    match /learningQueue/{itemId} {
+      allow get: if isValidId(itemId) && isSignedIn() && (existing().submittedBy == request.auth.uid || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && existing().submittedBy == request.auth.uid);
+      allow create: if isVerified()
+        && isValidId(itemId)
+        && isValidLearningQueueItem(incoming())
+        && incoming().submittedBy == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(itemId)
+        && isValidLearningQueueItem(incoming())
+        && existing().status == 'pending'
+        && incoming().submittedBy == existing().submittedBy
+        && incoming().prompt == existing().prompt
+        && incoming().response == existing().response
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(itemId);
+    }
+
+    // 12. Dedicated picture/SVG training collection (separate from model shards)
+    match /riaPictureTraining/{picId} {
+      allow get: if isValidId(picId) && isSignedIn() && (existing().isPublic == true || isAdmin());
+      allow list: if isSignedIn() && existing().isPublic == true;
+      allow create: if isAdmin()
+        && isValidId(picId)
+        && isValidPictureSample(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(picId)
+        && isValidPictureSample(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'tags', 'svg', 'css', 'description', 'isPublic', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(picId);
+    }
+  }
+}

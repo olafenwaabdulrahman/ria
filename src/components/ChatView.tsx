@@ -1,0 +1,1605 @@
+import React, { useEffect, useRef, useState } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import {
+  BookmarkPlus,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Download,
+  FileText,
+  Globe,
+  Image as ImageIcon,
+  Loader2,
+  MessageSquare,
+  Mic,
+  Paperclip,
+  Plus,
+  Send,
+  Settings2,
+  Square,
+  ThumbsDown,
+  ThumbsUp,
+  Trash2,
+  Volume2,
+  X,
+} from 'lucide-react';
+import type {
+  Attachment,
+  ConversationMeta,
+  DownloadedModelMeta,
+  GeneratedFile,
+  MemoryEntry,
+  MessageItem,
+  RiaBrainManifest,
+  RiaPictureSample,
+  RuntimeMode,
+  ThinkingLevel,
+} from '../lib/types';
+import {
+  inferWithRiaBrain,
+  matchTrainedPicture,
+  svgToCssSnippet,
+  synthesizeProceduralSvg,
+  type RiaBrainWeights,
+} from '../lib/riaBrain';
+import { estimateTokenCount } from '../lib/plans';
+import { triggerDownload } from '../lib/sourceExporter';
+import { generateSafeId } from '../lib/firebase';
+
+interface ChatViewProps {
+  conversations: ConversationMeta[];
+  activeConversationId: string | null;
+  messages: MessageItem[];
+  memories: MemoryEntry[];
+  mode: RuntimeMode;
+  brainManifest: RiaBrainManifest | null;
+  pictureSamples: RiaPictureSample[];
+  downloadedModels: DownloadedModelMeta[];
+  selectedModelKey: string;
+  onSelectModelKey: (key: string) => void;
+  onLoadLocalModel: (version: string) => Promise<RiaBrainWeights | null>;
+  onLoadLocalPictures: (version: string) => Promise<RiaPictureSample[]>;
+  onGoToDownloads: () => void;
+  onModeChange: (m: RuntimeMode) => void;
+  onSelectConversation: (id: string) => void;
+  onNewConversation: () => void;
+  onDeleteConversation: (id: string) => void;
+  onAppendMessages: (convId: string, newMessages: MessageItem[], titleHint: string, model: string, thinkingLevel: ThinkingLevel) => Promise<void>;
+  onSaveMemoryFromChat: (title: string, content: string) => Promise<void>;
+  onSaveGeneratedFile: (file: GeneratedFile) => Promise<void>;
+  onSuggestTraining: (prompt: string, response: string, feedback: 'positive' | 'correction' | 'usage') => Promise<void>;
+  onLearnLocally: (prompt: string, response: string) => Promise<void>;
+  onRecordUsage: (entry: {
+    source: 'chat' | 'audio' | 'image' | 'local';
+    model: string;
+    inputTokens: number;
+    outputTokens: number;
+    thinkingTokens: number;
+    totalTokens: number;
+    costUsd: number;
+    latencyMs: number;
+    status: 'ok' | 'error';
+  }) => Promise<void>;
+}
+
+function CodeBlock({
+  language,
+  code,
+}: {
+  language: string;
+  code: string;
+}) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // Ignore clipboard failures silently
+    }
+  };
+
+  return (
+    <div className="my-3 rounded-lg overflow-hidden border border-slate-700 bg-slate-950 w-full max-w-full">
+      <div className="px-3 py-1.5 flex items-center justify-between gap-2 bg-slate-900 border-b border-slate-800 text-[11px] text-slate-400">
+        <span className="font-mono uppercase tracking-wider">{language || 'code'}</span>
+        <button
+          type="button"
+          onClick={handleCopy}
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded hover:bg-slate-800 text-slate-300 hover:text-white transition-colors whitespace-nowrap"
+        >
+          {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+          {copied ? 'Copied' : 'Copy'}
+        </button>
+      </div>
+      <pre className="!m-0 !p-3 overflow-x-auto text-xs font-mono text-slate-100 leading-relaxed">
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
+}
+
+function SvgPreviewCard({
+  visual,
+}: {
+  visual: { title: string; svg: string; description: string; css?: string };
+}) {
+  const [blobUrl, setBlobUrl] = useState<string>('');
+  const [copiedCss, setCopiedCss] = useState(false);
+
+  useEffect(() => {
+    const blob = new Blob([visual.svg], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    setBlobUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [visual.svg]);
+
+  const downloadSvg = () => {
+    const blob = new Blob([visual.svg], { type: 'image/svg+xml;charset=utf-8' });
+    triggerDownload(blob, `${visual.title.toLowerCase().replace(/[^a-z0-9]+/g, '_') || 'ria_visual'}.svg`);
+  };
+
+  const downloadPng = () => {
+    if (!blobUrl) return;
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 1600;
+      canvas.height = 1000;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        canvas.toBlob((pngBlob) => {
+          if (pngBlob) {
+            triggerDownload(pngBlob, `${visual.title.toLowerCase().replace(/[^a-z0-9]+/g, '_') || 'ria_visual'}.png`);
+          }
+        }, 'image/png');
+      }
+    };
+    img.src = blobUrl;
+  };
+
+  const copyCss = async () => {
+    const css = visual.css || svgToCssSnippet(visual.title, visual.svg);
+    try {
+      await navigator.clipboard.writeText(css);
+      setCopiedCss(true);
+      setTimeout(() => setCopiedCss(false), 1600);
+    } catch {
+      // Ignore clipboard failures
+    }
+  };
+
+  return (
+    <div className="mt-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 overflow-hidden w-full max-w-full sm:max-w-xl">
+      {blobUrl && (
+        <img
+          src={blobUrl}
+          alt={visual.title}
+          className="w-full max-w-full h-auto block bg-slate-50 dark:bg-slate-950 object-contain"
+        />
+      )}
+      <div className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 dark:border-slate-800">
+        <div className="min-w-0 flex-1">
+          <div className="text-xs font-medium text-slate-900 dark:text-slate-100 truncate">{visual.title}</div>
+          <div className="text-xs text-slate-500 dark:text-slate-400 truncate">{visual.description}</div>
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={downloadSvg}
+            className="px-2.5 py-1 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 whitespace-nowrap"
+          >
+            SVG
+          </button>
+          <button
+            type="button"
+            onClick={downloadPng}
+            className="px-2.5 py-1 text-xs font-medium bg-slate-900 dark:bg-white text-white dark:text-slate-900 rounded-md hover:opacity-90 whitespace-nowrap"
+          >
+            PNG
+          </button>
+          <button
+            type="button"
+            onClick={copyCss}
+            className="px-2.5 py-1 inline-flex items-center gap-1 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 whitespace-nowrap"
+          >
+            {copiedCss ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+            {copiedCss ? 'Copied' : 'CSS'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function ChatView({
+  conversations,
+  activeConversationId,
+  messages,
+  memories,
+  mode,
+  brainManifest,
+  pictureSamples,
+  downloadedModels,
+  selectedModelKey,
+  onSelectModelKey,
+  onLoadLocalModel,
+  onLoadLocalPictures,
+  onGoToDownloads,
+  onModeChange,
+  onSelectConversation,
+  onNewConversation,
+  onDeleteConversation,
+  onAppendMessages,
+  onSaveMemoryFromChat,
+  onSaveGeneratedFile,
+  onSuggestTraining,
+  onLearnLocally,
+  onRecordUsage,
+}: ChatViewProps) {
+  const [input, setInput] = useState('');
+  const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel>('medium');
+  const [webSearch, setWebSearch] = useState(false);
+  const [autoLearnLocal, setAutoLearnLocal] = useState(false);
+  const [systemPrompt, setSystemPrompt] = useState('');
+  const [showSystemDrawer, setShowSystemDrawer] = useState(false);
+  const [showMobileChats, setShowMobileChats] = useState(false);
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [isSending, setIsSending] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
+  const [isTranscribing, setIsTranscribing] = useState(false);
+  const [isGeneratingVisual, setIsGeneratingVisual] = useState(false);
+  const [playingMsgId, setPlayingMsgId] = useState<string | null>(null);
+  const [expandedThoughts, setExpandedThoughts] = useState<Record<string, boolean>>({});
+  const [notice, setNotice] = useState<string | null>(null);
+  const [savedNoticeId, setSavedNoticeId] = useState<string | null>(null);
+  const [queuedNoticeId, setQueuedNoticeId] = useState<string | null>(null);
+  const [feedbackMsgId, setFeedbackMsgId] = useState<string | null>(null);
+  const [feedbackCorrection, setFeedbackCorrection] = useState('');
+  const [submittingFeedback, setSubmittingFeedback] = useState(false);
+
+  const isExternalAssist = mode === 'cloud' && selectedModelKey.startsWith('ext:');
+  const externalModelName = isExternalAssist ? selectedModelKey.slice(4) : 'gemini-helium';
+  const localSelectedVersion = selectedModelKey.startsWith('local:')
+    ? selectedModelKey.slice(6)
+    : downloadedModels[0]?.version || null;
+  const isUsingCloudBrain = mode === 'cloud' && selectedModelKey === 'cloud:ria-core';
+
+  const activeLabel = isExternalAssist
+    ? externalModelName
+    : isUsingCloudBrain
+      ? brainManifest
+        ? `Cloud Brain (v${brainManifest.version})`
+        : 'Cloud Brain (ria-core)'
+      : localSelectedVersion
+        ? `ria-core v${localSelectedVersion} (Local)`
+        : 'ria-core (Local)';
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const audioElRef = useRef<HTMLAudioElement | null>(null);
+  const scrollEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages.length, isSending]);
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    if (files.length === 0) return;
+
+    const added: Attachment[] = [];
+    for (const file of files.slice(0, 5 - attachments.length)) {
+      if (file.size > 10 * 1024 * 1024) {
+        setNotice(`"${file.name}" exceeds the 10 MB inline limit.`);
+        continue;
+      }
+      const mime = file.type || 'application/octet-stream';
+      const isImage = mime.startsWith('image/');
+      const isAudio = mime.startsWith('audio/');
+      const isPdf = mime === 'application/pdf';
+      const isText =
+        mime.startsWith('text/') ||
+        /\.(md|csv|json|js|ts|tsx|jsx|py|html|css|sql|xml|yaml|yml|txt|log)$/i.test(file.name);
+
+      const dataUrl = await new Promise<string>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.readAsDataURL(file);
+      });
+      const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : '';
+      let textContent: string | undefined;
+      if (isText) {
+        textContent = await file.text();
+      }
+
+      added.push({
+        id: generateSafeId('att'),
+        name: file.name,
+        mimeType: mime,
+        size: file.size,
+        kind: isImage ? 'image' : isAudio ? 'audio' : isPdf ? 'document' : 'text',
+        dataBase64: base64,
+        textContent: textContent?.slice(0, 35000),
+        previewUrl: isImage ? dataUrl : undefined,
+      });
+    }
+    setAttachments((prev) => [...prev, ...added]);
+    if (fileInputRef.current) fileInputRef.current.value = '';
+  };
+
+  const toggleRecording = async () => {
+    if (isRecording) {
+      mediaRecorderRef.current?.stop();
+      setIsRecording(false);
+      return;
+    }
+    setNotice(null);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      audioChunksRef.current = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
+      };
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
+        if (blob.size < 200) return;
+
+        const base64 = await new Promise<string>((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const s = String(reader.result || '');
+            resolve(s.includes(',') ? s.split(',')[1] : '');
+          };
+          reader.readAsDataURL(blob);
+        });
+
+        if (mode === 'cloud' && navigator.onLine) {
+          setIsTranscribing(true);
+          try {
+            const res = await fetch('/api/ria/transcribe', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ audioBase64: base64, mimeType: blob.type || 'audio/webm' }),
+            });
+            const data = (await res.json()) as {
+              text?: string;
+              error?: string;
+              model?: string;
+              tokens?: { input: number; output: number; thinking: number; total: number };
+              costUsd?: number;
+              latencyMs?: number;
+            };
+            if (!res.ok) throw new Error(data.error || 'Transcription failed');
+            if (data.text) {
+              setInput((prev) => (prev ? `${prev} ${data.text}` : data.text || ''));
+            }
+            if (data.tokens) {
+              await onRecordUsage({
+                source: 'audio',
+                model: data.model || 'gemini-3.5-transcribe',
+                inputTokens: data.tokens.input,
+                outputTokens: data.tokens.output,
+                thinkingTokens: data.tokens.thinking,
+                totalTokens: data.tokens.total,
+                costUsd: data.costUsd || 0,
+                latencyMs: data.latencyMs || 0,
+                status: 'ok',
+              });
+            }
+          } catch (err) {
+            setNotice(err instanceof Error ? err.message : 'Audio transcription failed.');
+          } finally {
+            setIsTranscribing(false);
+          }
+        } else {
+          setAttachments((prev) => [
+            ...prev,
+            {
+              id: generateSafeId('att'),
+              name: `recording_${Date.now()}.webm`,
+              mimeType: blob.type || 'audio/webm',
+              size: blob.size,
+              kind: 'audio',
+              dataBase64: base64,
+            },
+          ]);
+          setNotice('Audio attached locally. Switch to Cloud mode to transcribe speech.');
+        }
+      };
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setIsRecording(true);
+    } catch {
+      setNotice('Microphone permission was denied or is unavailable in this browser.');
+    }
+  };
+
+  const handleSpeak = async (msg: MessageItem) => {
+    if (playingMsgId === msg.id) {
+      audioElRef.current?.pause();
+      window.speechSynthesis?.cancel();
+      setPlayingMsgId(null);
+      return;
+    }
+    setPlayingMsgId(msg.id);
+
+    const plainText = msg.content.replace(/```[\s\S]*?```/g, ' [code block] ').slice(0, 1800);
+
+    if (mode === 'cloud' && navigator.onLine) {
+      try {
+        const res = await fetch('/api/ria/tts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: plainText, voice: 'Kore' }),
+        });
+        const data = (await res.json()) as {
+          audioDataUrl?: string;
+          error?: string;
+          tokens?: { input: number; output: number; thinking: number; total: number };
+          costUsd?: number;
+          latencyMs?: number;
+        };
+        if (!res.ok || !data.audioDataUrl) throw new Error(data.error || 'TTS failed');
+        const audio = new Audio(data.audioDataUrl);
+        audioElRef.current = audio;
+        audio.onended = () => setPlayingMsgId(null);
+        await audio.play();
+        if (data.tokens) {
+          await onRecordUsage({
+            source: 'audio',
+            model: 'gemini-3.8-flash-lite-tts',
+            inputTokens: data.tokens.input,
+            outputTokens: data.tokens.output,
+            thinkingTokens: 0,
+            totalTokens: data.tokens.total,
+            costUsd: data.costUsd || 0,
+            latencyMs: data.latencyMs || 0,
+            status: 'ok',
+          });
+        }
+        return;
+      } catch {
+        // fallback cleanly to browser Web Speech API
+      }
+    }
+
+    if ('speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(plainText);
+      utter.onend = () => setPlayingMsgId(null);
+      utter.onerror = () => setPlayingMsgId(null);
+      window.speechSynthesis.speak(utter);
+    } else {
+      setPlayingMsgId(null);
+      setNotice('Audio synthesis is unavailable in this browser.');
+    }
+  };
+
+  const handleGenerateVisual = async () => {
+    const prompt = input.trim();
+    if (!prompt || isGeneratingVisual) {
+      setNotice('Type a visual description in the message box, then click Create Visual.');
+      return;
+    }
+    setNotice(null);
+    setIsGeneratingVisual(true);
+    const convId = activeConversationId || generateSafeId('conv');
+    const useNative = !isExternalAssist || !navigator.onLine;
+    const activeModelName = useNative
+      ? localSelectedVersion && !isUsingCloudBrain
+        ? `ria-core-v${localSelectedVersion}`
+        : brainManifest
+          ? `ria-core-v${brainManifest.version}`
+          : 'ria-core-cloud'
+      : externalModelName;
+    const userMsg: MessageItem = {
+      id: generateSafeId('msg'),
+      conversationId: convId,
+      role: 'user',
+      content: `Create visual: ${prompt}`,
+      model: activeModelName,
+      mode: useNative ? (mode === 'local' ? 'local' : 'cloud') : 'cloud',
+      tokens: { input: estimateTokenCount(prompt), output: 0, thinking: 0, total: estimateTokenCount(prompt) },
+      costUsd: 0,
+      latencyMs: 0,
+      createdAt: Date.now(),
+    };
+    setInput('');
+
+    try {
+      if (useNative) {
+        const started = performance.now();
+        const localPics =
+          mode === 'local' && localSelectedVersion
+            ? await onLoadLocalPictures(localSelectedVersion)
+            : [];
+        const pool = localPics.length > 0 ? localPics : pictureSamples;
+        const matched = matchTrainedPicture(prompt, pool);
+        const svg = matched || synthesizeProceduralSvg(prompt);
+        const latencyMs = Math.max(2, Math.round(performance.now() - started));
+        const text = matched
+          ? `Found trained visual **${svg.title}**. Download it as SVG, PNG, or copy its CSS below.`
+          : `Created vector visual **${svg.title}** directly with ria-core. Download it as SVG, PNG, or copy its CSS below.`;
+        const outputTokens = estimateTokenCount(text);
+        const assistantMsg: MessageItem = {
+          id: generateSafeId('msg'),
+          conversationId: convId,
+          role: 'assistant',
+          content: text,
+          model: activeModelName,
+          mode: mode === 'local' ? 'local' : 'cloud',
+          thinkingSummary: matched
+            ? `Matched trained picture "${matched.title}" from ${localPics.length > 0 ? 'offline IndexedDB bundle' : 'cloud picture collection'}.`
+            : `No trained picture matched; synthesized procedural SVG fallback natively using ria-core.`,
+          visualSvg: svg,
+          tokens: {
+            input: userMsg.tokens.input,
+            output: outputTokens,
+            thinking: 8,
+            total: userMsg.tokens.input + outputTokens + 8,
+          },
+          costUsd: 0,
+          latencyMs,
+          createdAt: Date.now() + 1,
+        };
+        await onAppendMessages(convId, [userMsg, assistantMsg], prompt.slice(0, 48), activeModelName, thinkingLevel);
+        await onSaveGeneratedFile({
+          id: generateSafeId('file'),
+          name: `${(svg.title || 'ria_visual').toLowerCase().replace(/[^a-z0-9]+/g, '_')}.svg`,
+          mimeType: 'image/svg+xml',
+          content: svg.svg,
+          createdAt: Date.now(),
+        });
+        await onRecordUsage({
+          source: 'image',
+          model: activeModelName,
+          inputTokens: assistantMsg.tokens.input,
+          outputTokens: assistantMsg.tokens.output,
+          thinkingTokens: assistantMsg.tokens.thinking,
+          totalTokens: assistantMsg.tokens.total,
+          costUsd: 0,
+          latencyMs,
+          status: 'ok',
+        });
+        return;
+      }
+
+      const res = await fetch('/api/ria/visual', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt }),
+      });
+      const data = (await res.json()) as {
+        title?: string;
+        description?: string;
+        svg?: string;
+        model?: string;
+        tokens?: { input: number; output: number; thinking: number; total: number };
+        costUsd?: number;
+        latencyMs?: number;
+        error?: string;
+      };
+      if (!res.ok || !data.svg) throw new Error(data.error || 'Visual creation failed');
+
+      const assistantMsg: MessageItem = {
+        id: generateSafeId('msg'),
+        conversationId: convId,
+        role: 'assistant',
+        content: `Created vector visual **${data.title}** (${data.description}). Download it as SVG or high-resolution PNG below.`,
+        model: data.model || 'gemini-helium',
+        mode: 'cloud',
+        visualSvg: { title: data.title || 'Visual', svg: data.svg, description: data.description || '' },
+        tokens: data.tokens || { input: 20, output: 180, thinking: 0, total: 200 },
+        costUsd: data.costUsd || 0,
+        latencyMs: data.latencyMs || 0,
+        createdAt: Date.now() + 1,
+      };
+      await onAppendMessages(convId, [userMsg, assistantMsg], prompt.slice(0, 48), data.model || externalModelName, thinkingLevel);
+      await onSaveGeneratedFile({
+        id: generateSafeId('file'),
+        name: `${(data.title || 'ria_visual').toLowerCase().replace(/[^a-z0-9]+/g, '_')}.svg`,
+        mimeType: 'image/svg+xml',
+        content: data.svg,
+        createdAt: Date.now(),
+      });
+      await onRecordUsage({
+        source: 'image',
+        model: data.model || 'gemini-helium',
+        inputTokens: assistantMsg.tokens.input,
+        outputTokens: assistantMsg.tokens.output,
+        thinkingTokens: 0,
+        totalTokens: assistantMsg.tokens.total,
+        costUsd: assistantMsg.costUsd,
+        latencyMs: assistantMsg.latencyMs,
+        status: 'ok',
+      });
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Failed to create visual.');
+    } finally {
+      setIsGeneratingVisual(false);
+    }
+  };
+
+  const handleSubmit = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const trimmed = input.trim();
+    if ((!trimmed && attachments.length === 0) || isSending) return;
+
+    setNotice(null);
+    setIsSending(true);
+    const convId = activeConversationId || generateSafeId('conv');
+    const currentAttachments = [...attachments];
+    setInput('');
+    setAttachments([]);
+
+    const historyPayload = messages.slice(-24).map((m) => ({
+      role: m.role,
+      content: m.content.slice(0, 6000),
+    }));
+
+    const memoryPayload = memories.slice(0, 12).map((m) => ({
+      title: m.title,
+      content: m.content.slice(0, 1200),
+    }));
+
+    const runCloudBrain = mode === 'cloud' && selectedModelKey === 'cloud:ria-core' && navigator.onLine;
+    const runLocalModel = mode === 'local' || selectedModelKey.startsWith('local:') || !navigator.onLine;
+    const activeModelName = runCloudBrain
+      ? brainManifest
+        ? `ria-core-v${brainManifest.version}`
+        : 'ria-core-cloud'
+      : runLocalModel
+        ? localSelectedVersion
+          ? `ria-core-v${localSelectedVersion}`
+          : 'ria-core-local'
+        : externalModelName;
+
+    const userMsg: MessageItem = {
+      id: generateSafeId('msg'),
+      conversationId: convId,
+      role: 'user',
+      content: trimmed || `Analyze ${currentAttachments.length} attached file(s).`,
+      model: activeModelName,
+      mode: runLocalModel ? 'local' : 'cloud',
+      attachments: currentAttachments.map((a) => ({ name: a.name, mimeType: a.mimeType, kind: a.kind, size: a.size })),
+      tokens: { input: estimateTokenCount(trimmed || 'attachment'), output: 0, thinking: 0, total: estimateTokenCount(trimmed || 'attachment') },
+      costUsd: 0,
+      latencyMs: 0,
+      createdAt: Date.now(),
+    };
+
+    try {
+      // 1. Lightweight Cloud Brain (0 bytes downloaded to browser, full multi-turn context)
+      if (runCloudBrain) {
+        const res = await fetch('/api/brain/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            message: userMsg.content,
+            history: historyPayload,
+            memories: memoryPayload,
+            attachments: currentAttachments.map((a) => ({
+              name: a.name,
+              mimeType: a.mimeType,
+              size: a.size,
+              textContent: a.textContent,
+            })),
+          }),
+        });
+        const data = (await res.json()) as {
+          text?: string;
+          model?: string;
+          thinkingSummary?: string;
+          visualSvg?: { title: string; svg: string; description: string; css?: string };
+          tokens?: { input: number; output: number; thinking: number; total: number };
+          latencyMs?: number;
+          error?: string;
+        };
+        if (!res.ok) throw new Error(data.error || `Cloud brain failed (HTTP ${res.status})`);
+        const assistantMsg: MessageItem = {
+          id: generateSafeId('msg'),
+          conversationId: convId,
+          role: 'assistant',
+          content: data.text || '',
+          model: data.model || activeModelName,
+          mode: 'cloud',
+          thinkingSummary: data.thinkingSummary,
+          visualSvg: data.visualSvg,
+          tokens: data.tokens || { input: userMsg.tokens.input, output: 10, thinking: 0, total: userMsg.tokens.input + 10 },
+          costUsd: 0,
+          latencyMs: data.latencyMs || 0,
+          createdAt: Date.now() + 1,
+        };
+        await onAppendMessages(convId, [userMsg, assistantMsg], userMsg.content.slice(0, 48), assistantMsg.model, thinkingLevel);
+        if (autoLearnLocal) {
+          await onLearnLocally(userMsg.content, assistantMsg.content);
+        }
+        await onRecordUsage({
+          source: 'chat',
+          model: assistantMsg.model,
+          inputTokens: assistantMsg.tokens.input,
+          outputTokens: assistantMsg.tokens.output,
+          thinkingTokens: assistantMsg.tokens.thinking,
+          totalTokens: assistantMsg.tokens.total,
+          costUsd: 0,
+          latencyMs: assistantMsg.latencyMs,
+          status: 'ok',
+        });
+        return;
+      }
+
+      // 2. Downloaded local IndexedDB model (lazy-loaded on demand, runs fully offline)
+      if (runLocalModel) {
+        const loadedBrain = localSelectedVersion ? await onLoadLocalModel(localSelectedVersion) : null;
+        const localPics = localSelectedVersion ? await onLoadLocalPictures(localSelectedVersion) : [];
+        const res = await inferWithRiaBrain(
+          loadedBrain,
+          userMsg.content,
+          memories,
+          currentAttachments,
+          historyPayload,
+          localPics.length > 0 ? localPics : pictureSamples
+        );
+        const assistantMsg: MessageItem = {
+          id: generateSafeId('msg'),
+          conversationId: convId,
+          role: 'assistant',
+          content: res.text,
+          model: res.model,
+          mode: 'local',
+          thinkingSummary: res.thinkingSummary,
+          generatedFiles: res.generatedFiles,
+          visualSvg: res.visualSvg,
+          tokens: res.tokens,
+          costUsd: 0,
+          latencyMs: res.latencyMs,
+          createdAt: Date.now() + 1,
+        };
+        for (const f of res.generatedFiles) {
+          await onSaveGeneratedFile(f);
+        }
+        await onAppendMessages(convId, [userMsg, assistantMsg], userMsg.content.slice(0, 48), res.model, thinkingLevel);
+        if (autoLearnLocal) {
+          await onLearnLocally(userMsg.content, res.text);
+        }
+        await onRecordUsage({
+          source: 'local',
+          model: res.model,
+          inputTokens: res.tokens.input,
+          outputTokens: res.tokens.output,
+          thinkingTokens: res.tokens.thinking,
+          totalTokens: res.tokens.total,
+          costUsd: 0,
+          latencyMs: res.latencyMs,
+          status: 'ok',
+        });
+        return;
+      }
+
+      // 3. Optional External Web Assist (Gemini)
+      const res = await fetch('/api/ria/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: userMsg.content,
+          history: historyPayload,
+          model: externalModelName,
+          thinkingLevel,
+          webSearch,
+          memories: memoryPayload,
+          attachments: currentAttachments.map((a) => ({
+            name: a.name,
+            mimeType: a.mimeType,
+            kind: a.kind,
+            dataBase64: a.dataBase64,
+            textContent: a.textContent,
+          })),
+          systemPrompt: systemPrompt || undefined,
+        }),
+      });
+      const data = (await res.json()) as {
+        text?: string;
+        model?: string;
+        thinkingSummary?: string;
+        citations?: Array<{ url: string; title?: string }>;
+        generatedFiles?: Array<{ name: string; mimeType: string; content: string }>;
+        tokens?: { input: number; output: number; thinking: number; total: number };
+        costUsd?: number;
+        latencyMs?: number;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || `Request failed (HTTP ${res.status})`);
+
+      const filesWithIds: GeneratedFile[] = (data.generatedFiles || []).map((f) => ({
+        id: generateSafeId('file'),
+        name: f.name,
+        mimeType: f.mimeType,
+        content: f.content,
+        createdAt: Date.now(),
+      }));
+      for (const f of filesWithIds) {
+        await onSaveGeneratedFile(f);
+      }
+
+      const assistantMsg: MessageItem = {
+        id: generateSafeId('msg'),
+        conversationId: convId,
+        role: 'assistant',
+        content: data.text || '(No text returned)',
+        model: data.model || externalModelName,
+        mode: 'cloud',
+        thinkingSummary: data.thinkingSummary || undefined,
+        citations: data.citations || [],
+        generatedFiles: filesWithIds,
+        tokens: data.tokens || { input: 0, output: 0, thinking: 0, total: 0 },
+        costUsd: data.costUsd || 0,
+        latencyMs: data.latencyMs || 0,
+        createdAt: Date.now() + 1,
+      };
+      await onAppendMessages(convId, [userMsg, assistantMsg], userMsg.content.slice(0, 48), assistantMsg.model, thinkingLevel);
+      await onRecordUsage({
+        source: 'chat',
+        model: assistantMsg.model,
+        inputTokens: assistantMsg.tokens.input,
+        outputTokens: assistantMsg.tokens.output,
+        thinkingTokens: assistantMsg.tokens.thinking,
+        totalTokens: assistantMsg.tokens.total,
+        costUsd: assistantMsg.costUsd,
+        latencyMs: assistantMsg.latencyMs,
+        status: 'ok',
+      });
+    } catch (err) {
+      const errText = err instanceof Error ? err.message : 'Unable to reach ria backend.';
+      setNotice(errText);
+      await onRecordUsage({
+        source: 'chat',
+        model: activeModelName,
+        inputTokens: userMsg.tokens.input,
+        outputTokens: 0,
+        thinkingTokens: 0,
+        totalTokens: userMsg.tokens.input,
+        costUsd: 0,
+        latencyMs: 0,
+        status: 'error',
+      });
+    } finally {
+      setIsSending(false);
+    }
+  };
+
+  return (
+    <div className="flex h-[calc(100vh-4rem)] min-h-0">
+      {/* Conversation History Column */}
+      <div className="hidden lg:flex w-60 shrink-0 flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1623]">
+        <div className="p-3 border-b border-slate-200 dark:border-slate-800">
+          <button
+            onClick={onNewConversation}
+            className="w-full h-9 px-3 flex items-center justify-center gap-2 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            New conversation
+          </button>
+        </div>
+        <div className="flex-1 overflow-y-auto p-2 space-y-1">
+          {conversations.length === 0 ? (
+            <p className="px-2 py-4 text-xs text-slate-500 dark:text-slate-400">
+              Conversations are saved automatically in IndexedDB and synced when signed in.
+            </p>
+          ) : (
+            conversations.map((c) => (
+              <div
+                key={c.id}
+                className={`group flex items-center justify-between gap-1 px-2.5 py-2 rounded-lg text-xs cursor-pointer transition-colors ${
+                  c.id === activeConversationId
+                    ? 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white font-medium'
+                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                }`}
+                onClick={() => onSelectConversation(c.id)}
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="truncate">{c.title}</div>
+                  <div className="text-[11px] text-slate-400 dark:text-slate-500 tabular-nums">
+                    {c.mode === 'local' ? 'Local' : 'Cloud'} · {c.tokenCount.toLocaleString()} tok
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  aria-label="Delete conversation"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDeleteConversation(c.id);
+                  }}
+                  className="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-400 hover:text-rose-500 transition-opacity"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+
+      {/* Mobile Conversations Drawer */}
+      {showMobileChats && (
+        <div className="fixed inset-0 z-40 lg:hidden flex">
+          <div className="w-72 bg-white dark:bg-[#0F1623] border-r border-slate-200 dark:border-slate-800 flex flex-col">
+            <div className="p-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+              <span className="text-sm font-semibold text-slate-900 dark:text-white">Chats ({conversations.length})</span>
+              <button
+                type="button"
+                onClick={() => setShowMobileChats(false)}
+                className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-3 border-b border-slate-200 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => {
+                  onNewConversation();
+                  setShowMobileChats(false);
+                }}
+                className="w-full h-9 px-3 flex items-center justify-center gap-2 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                New chat
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-2 space-y-1">
+              {conversations.length === 0 ? (
+                <p className="px-2 py-4 text-xs text-slate-500">No saved chats yet.</p>
+              ) : (
+                conversations.map((c) => (
+                  <div
+                    key={c.id}
+                    onClick={() => {
+                      onSelectConversation(c.id);
+                      setShowMobileChats(false);
+                    }}
+                    className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs cursor-pointer ${
+                      c.id === activeConversationId
+                        ? 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white font-medium'
+                        : 'text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate">{c.title}</div>
+                      <div className="text-[11px] text-slate-400 tabular-nums">
+                        {c.messageCount} msgs · {c.mode === 'local' ? 'Local' : 'Cloud'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      aria-label="Delete conversation"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeleteConversation(c.id);
+                      }}
+                      className="p-1 text-slate-400 hover:text-rose-500"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+          <div className="flex-1 bg-slate-950/40" onClick={() => setShowMobileChats(false)} />
+        </div>
+      )}
+
+      {/* Main Chat Pane */}
+      <div className="flex-1 flex flex-col min-w-0 bg-[#F7F8FA] dark:bg-[#0B0F17]">
+        {/* Toolbar */}
+        <div className="px-4 md:px-6 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1623] flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            {/* Mobile Chats switcher + New Chat */}
+            <button
+              type="button"
+              onClick={() => setShowMobileChats(true)}
+              className="lg:hidden h-7 px-2 flex items-center gap-1.5 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-md text-slate-700 dark:text-slate-200 whitespace-nowrap"
+            >
+              <MessageSquare className="w-3.5 h-3.5" />
+              Chats ({conversations.length})
+            </button>
+            <button
+              type="button"
+              onClick={onNewConversation}
+              className="lg:hidden h-7 px-2 flex items-center gap-1 text-xs font-medium bg-blue-600 text-white rounded-md whitespace-nowrap"
+              title="Start a new chat"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              New
+            </button>
+
+            <div className="flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800">
+              <button
+                type="button"
+                onClick={() => {
+                  onModeChange('cloud');
+                  if (selectedModelKey.startsWith('local:') && downloadedModels.length === 0) {
+                    onSelectModelKey('cloud:ria-core');
+                  }
+                }}
+                className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  mode === 'cloud'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                Cloud Brain
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onModeChange('local');
+                  if (!selectedModelKey.startsWith('local:') && downloadedModels.length > 0) {
+                    onSelectModelKey(`local:${downloadedModels[0].version}`);
+                  }
+                }}
+                className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  mode === 'local'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                Offline
+              </button>
+            </div>
+
+            <select
+              aria-label="Select model"
+              value={mode === 'local' && localSelectedVersion ? `local:${localSelectedVersion}` : selectedModelKey}
+              onChange={(e) => {
+                const val = e.target.value;
+                onSelectModelKey(val);
+                if (val.startsWith('local:')) {
+                  onModeChange('local');
+                } else {
+                  onModeChange('cloud');
+                }
+              }}
+              className="h-7 px-2 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-700 dark:text-slate-200"
+            >
+              <option value="cloud:ria-core">
+                {brainManifest ? `Cloud Brain (ria-core v${brainManifest.version})` : 'Cloud Brain (ria-core)'}
+              </option>
+              {downloadedModels.length > 0 && (
+                <optgroup label="Downloaded (Offline IndexedDB)">
+                  {downloadedModels.map((dm) => (
+                    <option key={dm.version} value={`local:${dm.version}`}>
+                      ria-core v{dm.version} (Local)
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              <optgroup label="External Assist (Optional)">
+                <option value="ext:gemini-helium">Web Assist (Helium)</option>
+                <option value="ext:gemini-3.5-flash-lite">Web Assist (Flash Lite)</option>
+              </optgroup>
+            </select>
+
+            {mode === 'local' && downloadedModels.length === 0 && (
+              <button
+                type="button"
+                onClick={onGoToDownloads}
+                className="h-7 px-2.5 text-xs font-medium text-blue-600 dark:text-blue-400 border border-blue-200 dark:border-blue-800 rounded-md hover:bg-blue-50 dark:hover:bg-blue-950/40 whitespace-nowrap"
+              >
+                Download a model
+              </button>
+            )}
+
+            {isExternalAssist && (
+              <>
+                <select
+                  aria-label="Thinking depth"
+                  value={thinkingLevel}
+                  onChange={(e) => setThinkingLevel(e.target.value as ThinkingLevel)}
+                  className="h-7 px-2 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-700 dark:text-slate-200"
+                >
+                  <option value="minimal">Think: Minimal</option>
+                  <option value="low">Think: Low</option>
+                  <option value="medium">Think: Medium</option>
+                  <option value="high">Think: High</option>
+                </select>
+
+                <button
+                  type="button"
+                  onClick={() => setWebSearch((v) => !v)}
+                  className={`h-7 px-2.5 flex items-center gap-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap ${
+                    webSearch
+                      ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <Globe className="w-3.5 h-3.5" />
+                  Web Search
+                </button>
+              </>
+            )}
+
+            <label className="h-7 px-2 flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400 border border-slate-200 dark:border-slate-700 rounded-md cursor-pointer select-none whitespace-nowrap">
+              <input
+                type="checkbox"
+                checked={autoLearnLocal}
+                onChange={(e) => setAutoLearnLocal(e.target.checked)}
+                className="accent-blue-600"
+              />
+              Auto-learn
+            </label>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {messages.length > 0 && (
+              <span className="hidden sm:inline text-[11px] text-slate-500 tabular-nums whitespace-nowrap">
+                Context: {messages.length} turn{messages.length === 1 ? '' : 's'}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowSystemDrawer((v) => !v)}
+              className="h-7 px-2.5 flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white border border-slate-200 dark:border-slate-700 rounded-md whitespace-nowrap"
+            >
+              <Settings2 className="w-3.5 h-3.5" />
+              Instructions
+            </button>
+          </div>
+        </div>
+
+        {showSystemDrawer && (
+          <div className="px-4 md:px-6 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60">
+            <div className="max-w-3xl flex flex-col gap-1.5">
+              <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                Custom system instruction ({memories.length} learned memories automatically included)
+              </label>
+              <textarea
+                value={systemPrompt}
+                onChange={(e) => setSystemPrompt(e.target.value)}
+                rows={2}
+                placeholder="Example: Respond concisely with TypeScript examples and always structure comparisons as tables."
+                className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Messages */}
+        <div className="flex-1 overflow-y-auto px-4 md:px-6 py-6">
+          <div className="max-w-3xl mx-auto space-y-6">
+            {messages.length === 0 && (
+              <div className="py-12 md:py-16 flex flex-col items-center text-center gap-5">
+                <img
+                  src="/src/assets/images/ria_assistant_emblem_1798555468376.jpg"
+                  alt="ria mark"
+                  referrerPolicy="no-referrer"
+                  className="w-14 h-14 rounded-xl object-cover border border-slate-200 dark:border-slate-700"
+                />
+                <div className="space-y-1.5">
+                  <h2 className="font-display text-2xl font-semibold text-slate-900 dark:text-white">
+                    Ask ria anything
+                  </h2>
+                  <p className="text-sm text-slate-600 dark:text-slate-400 max-w-md">
+                    {mode === 'local'
+                      ? localSelectedVersion
+                        ? `Offline mode using ${activeLabel} from IndexedDB. Remembers facts across turns in each chat.`
+                        : 'No offline model downloaded yet. Visit Source & Offline to download ria-core, or switch to Cloud Brain.'
+                      : isExternalAssist
+                        ? 'External web assist is selected. Switch back to Cloud Brain or a downloaded ria-core model anytime.'
+                        : `Running lightweight on ${activeLabel} with zero browser model download. Multi-turn chat memory is active.`}
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 w-full max-w-xl text-left pt-2">
+                  {[
+                    'I am in the kitchen',
+                    'Who are you and how are you trained?',
+                    'Create a responsive HTML page saved as ria_page.html',
+                    'Draw a flying fish over ocean waves at sunrise',
+                  ].map((prompt) => (
+                    <button
+                      key={prompt}
+                      type="button"
+                      onClick={() => setInput(prompt)}
+                      className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] hover:border-blue-400 dark:hover:border-blue-500 text-xs text-slate-700 dark:text-slate-300 leading-relaxed transition-colors text-left"
+                    >
+                      {prompt}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {messages.map((msg, msgIdx) => (
+              <div
+                key={msg.id}
+                className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
+              >
+                <div
+                  className={`max-w-[88%] ${
+                    msg.role === 'user'
+                      ? 'bg-blue-600 text-white rounded-xl rounded-tr-sm px-4 py-3 text-sm'
+                      : 'w-full text-slate-900 dark:text-slate-100'
+                  }`}
+                >
+                  {msg.role === 'user' ? (
+                    <div className="space-y-2">
+                      {msg.attachments && msg.attachments.length > 0 && (
+                        <div className="flex flex-wrap gap-2 text-xs text-blue-100">
+                          {msg.attachments.map((att, i) => (
+                            <span key={i} className="inline-flex items-center gap-1 underline decoration-blue-300/60">
+                              <FileText className="w-3 h-3" />
+                              {att.name}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      <div className="whitespace-pre-wrap leading-relaxed">{msg.content}</div>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                        <div className="flex items-center gap-2 tabular-nums">
+                          <span className="font-medium text-slate-700 dark:text-slate-200">ria</span>
+                          <span>·</span>
+                          <span>{msg.model}</span>
+                          <span>·</span>
+                          <span>{msg.latencyMs} ms</span>
+                          <span>·</span>
+                          <span>{msg.tokens.total.toLocaleString()} tok</span>
+                          {msg.costUsd > 0 && (
+                            <>
+                              <span>·</span>
+                              <span>${msg.costUsd.toFixed(5)}</span>
+                            </>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleSpeak(msg)}
+                            className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 hover:text-slate-900 dark:hover:text-white transition-colors"
+                            title={playingMsgId === msg.id ? 'Stop audio' : 'Read aloud'}
+                          >
+                            {playingMsgId === msg.id ? <Square className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await onSaveMemoryFromChat(
+                                msg.content.slice(0, 60).replace(/[#*\n]/g, ' ').trim() || 'Saved note',
+                                msg.content.slice(0, 4000)
+                              );
+                              setSavedNoticeId(msg.id);
+                              setTimeout(() => setSavedNoticeId(null), 1800);
+                            }}
+                            className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 hover:text-slate-900 dark:hover:text-white transition-colors"
+                            title="Save to ria memory"
+                          >
+                            <BookmarkPlus className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const prevUser = [...messages.slice(0, msgIdx)].reverse().find((m) => m.role === 'user');
+                              const promptText = prevUser?.content || 'Conversation example';
+                              try {
+                                await onSuggestTraining(promptText, msg.content, 'positive');
+                                setQueuedNoticeId(msg.id);
+                                setTimeout(() => setQueuedNoticeId(null), 2000);
+                              } catch (err) {
+                                setNotice(err instanceof Error ? err.message : 'Sign in to suggest examples for training.');
+                              }
+                            }}
+                            className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors"
+                            title="Helpful — suggest for training"
+                          >
+                            <ThumbsUp className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setFeedbackMsgId((curr) => (curr === msg.id ? null : msg.id));
+                              setFeedbackCorrection('');
+                            }}
+                            className={`p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-800 transition-colors ${
+                              feedbackMsgId === msg.id
+                                ? 'text-rose-600 dark:text-rose-400'
+                                : 'text-slate-500 hover:text-rose-600 dark:hover:text-rose-400'
+                            }`}
+                            title="Report wrong answer / submit negative feedback to Admin"
+                          >
+                            <ThumbsDown className="w-3.5 h-3.5" />
+                          </button>
+                          {savedNoticeId === msg.id && (
+                            <span className="text-[11px] text-emerald-600 dark:text-emerald-400 whitespace-nowrap">Saved</span>
+                          )}
+                          {queuedNoticeId === msg.id && (
+                            <span className="text-[11px] text-blue-600 dark:text-blue-400 whitespace-nowrap">Sent to Admin</span>
+                          )}
+                        </div>
+                      </div>
+
+                      {feedbackMsgId === msg.id && (
+                        <div className="p-3 rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50/70 dark:bg-rose-950/30 space-y-2">
+                          <div className="text-xs font-medium text-rose-800 dark:text-rose-300">
+                            Send negative feedback to Admin so ria can be corrected and retrained
+                          </div>
+                          <textarea
+                            rows={2}
+                            value={feedbackCorrection}
+                            onChange={(e) => setFeedbackCorrection(e.target.value)}
+                            placeholder="Optional: type what ria should have replied instead..."
+                            className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-950 border border-rose-200 dark:border-rose-800 rounded-md text-slate-900 dark:text-slate-100"
+                          />
+                          <div className="flex items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setFeedbackMsgId(null)}
+                              className="h-7 px-2.5 text-xs text-slate-600 dark:text-slate-300 hover:underline"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              disabled={submittingFeedback}
+                              onClick={async () => {
+                                const prevUser = [...messages.slice(0, msgIdx)].reverse().find((m) => m.role === 'user');
+                                const promptText = prevUser?.content || 'Conversation example';
+                                const submittedText = feedbackCorrection.trim()
+                                  ? `${feedbackCorrection.trim()}\n\n[Previous model response: ${msg.content.slice(0, 600)}]`
+                                  : msg.content;
+                                setSubmittingFeedback(true);
+                                try {
+                                  await onSuggestTraining(promptText, submittedText, 'correction');
+                                  setFeedbackMsgId(null);
+                                  setFeedbackCorrection('');
+                                  setQueuedNoticeId(msg.id);
+                                  setTimeout(() => setQueuedNoticeId(null), 2400);
+                                } catch (err) {
+                                  setNotice(err instanceof Error ? err.message : 'Sign in to submit negative feedback.');
+                                } finally {
+                                  setSubmittingFeedback(false);
+                                }
+                              }}
+                              className="h-7 px-3 text-xs font-medium bg-rose-600 hover:bg-rose-700 text-white rounded-md disabled:opacity-50"
+                            >
+                              {submittingFeedback ? 'Sending...' : 'Submit feedback'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {msg.thinkingSummary && (
+                        <div className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#111827] overflow-hidden">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedThoughts((prev) => ({ ...prev, [msg.id]: !prev[msg.id] }))
+                            }
+                            className="w-full px-3 py-2 flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
+                          >
+                            {expandedThoughts[msg.id] ? (
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5" />
+                            )}
+                            Reasoning summary
+                          </button>
+                          {expandedThoughts[msg.id] && (
+                            <div className="px-3 pb-3 text-xs text-slate-600 dark:text-slate-400 whitespace-pre-wrap border-t border-slate-100 dark:border-slate-800 pt-2">
+                              {msg.thinkingSummary}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="ria-prose bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 overflow-x-auto">
+                        <ReactMarkdown
+                          remarkPlugins={[remarkGfm]}
+                          components={{
+                            pre({ children }) {
+                              const child = React.Children.only(children) as React.ReactElement<{ className?: string; children?: React.ReactNode }> | null;
+                              const className = child?.props?.className || '';
+                              const match = /language-([^\s]+)/.exec(className);
+                              const rawCode = String(child?.props?.children ?? '').replace(/\n$/, '');
+                              return <CodeBlock language={match?.[1] || 'code'} code={rawCode} />;
+                            },
+                          }}
+                        >
+                          {msg.content}
+                        </ReactMarkdown>
+                      </div>
+
+                      {msg.visualSvg && <SvgPreviewCard visual={msg.visualSvg} />}
+
+                      {msg.generatedFiles && msg.generatedFiles.length > 0 && (
+                        <div className="flex flex-wrap gap-2">
+                          {msg.generatedFiles.map((file) => (
+                            <button
+                              key={file.id}
+                              type="button"
+                              onClick={() => {
+                                const blob = new Blob([file.content], { type: file.mimeType });
+                                triggerDownload(blob, file.name);
+                              }}
+                              className="inline-flex items-center gap-2 px-3 py-2 text-xs font-medium bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 hover:border-blue-500 rounded-lg text-slate-800 dark:text-slate-200 transition-colors"
+                            >
+                              <Download className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                              {file.name}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      {msg.citations && msg.citations.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+                          <span className="font-medium text-slate-600 dark:text-slate-300">Sources:</span>
+                          {msg.citations.map((c, idx) => (
+                            <a
+                              key={idx}
+                              href={c.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-blue-600 dark:text-blue-400 hover:underline truncate max-w-[220px]"
+                            >
+                              {c.title || c.url}
+                            </a>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            ))}
+
+            {(isSending || isGeneratingVisual) && (
+              <div className="flex items-center gap-2.5 text-sm text-slate-500 dark:text-slate-400">
+                <Loader2 className="w-4 h-4 animate-spin text-blue-600" />
+                <span>
+                  {isGeneratingVisual
+                    ? isExternalAssist
+                      ? 'Synthesizing external vector visual...'
+                      : 'Synthesizing SVG with ria-core...'
+                    : isExternalAssist
+                      ? 'Calling optional external assist...'
+                    : `Running ${activeLabel}...`}
+                </span>
+              </div>
+            )}
+            <div ref={scrollEndRef} />
+          </div>
+        </div>
+
+        {/* Composer */}
+        <div className="border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1623] px-4 md:px-6 py-3.5">
+          <div className="max-w-3xl mx-auto space-y-2.5">
+            {notice && (
+              <div className="flex items-center justify-between gap-3 px-3 py-2 text-xs text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-lg">
+                <span>{notice}</span>
+                <button type="button" onClick={() => setNotice(null)}>
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {attachments.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {attachments.map((att) => (
+                  <div
+                    key={att.id}
+                    className="flex items-center gap-2 pl-2 pr-1.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs text-slate-700 dark:text-slate-200"
+                  >
+                    {att.previewUrl ? (
+                      <img src={att.previewUrl} alt={att.name} className="w-5 h-5 rounded object-cover" />
+                    ) : (
+                      <FileText className="w-3.5 h-3.5 text-slate-500" />
+                    )}
+                    <span className="max-w-[140px] truncate">{att.name}</span>
+                    <button
+                      type="button"
+                      onClick={() => setAttachments((prev) => prev.filter((a) => a.id !== att.id))}
+                      className="p-0.5 hover:text-rose-500"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <form
+              onSubmit={handleSubmit}
+              className="flex flex-col gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F7F8FA] dark:bg-[#0B0F17] p-2 focus-within:border-blue-500 transition-colors"
+            >
+              <textarea
+                rows={2}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    handleSubmit();
+                  }
+                }}
+                placeholder={
+                  isTranscribing
+                    ? 'Transcribing voice recording...'
+                    : mode === 'local'
+                      ? 'Ask ria offline (WASM + IndexedDB)...'
+                      : 'Message ria, ask to create files, or describe a visual...'
+                }
+                className="w-full resize-none bg-transparent px-2 py-1 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
+              />
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <div className="flex items-center gap-1">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    multiple
+                    accept="image/*,audio/*,.pdf,.txt,.md,.csv,.json,.js,.ts,.tsx,.py,.html,.css,.sql"
+                    onChange={handleFileChange}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="h-8 px-2.5 flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap"
+                    title="Attach image, PDF, audio, or document"
+                  >
+                    <Paperclip className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Attach</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={toggleRecording}
+                    disabled={isTranscribing}
+                    className={`h-8 px-2.5 flex items-center gap-1.5 text-xs rounded-md transition-colors whitespace-nowrap ${
+                      isRecording
+                        ? 'bg-rose-600 text-white'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+                    }`}
+                    title={isRecording ? 'Stop recording' : 'Record voice'}
+                  >
+                    <Mic className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">{isRecording ? 'Stop' : isTranscribing ? 'Transcribing' : 'Voice'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleGenerateVisual}
+                    disabled={isGeneratingVisual}
+                    className="h-8 px-2.5 flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap"
+                    title="Synthesize vector visual (SVG/PNG)"
+                  >
+                    <ImageIcon className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Visual</span>
+                  </button>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isSending || (!input.trim() && attachments.length === 0)}
+                  className="h-8 px-4 flex items-center gap-1.5 text-xs font-medium bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg transition-colors whitespace-nowrap"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  Send
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

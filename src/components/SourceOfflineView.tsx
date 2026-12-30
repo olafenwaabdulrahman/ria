@@ -1,0 +1,371 @@
+import { useEffect, useState } from 'react';
+import {
+  Check,
+  CloudUpload,
+  Cpu,
+  Download,
+  FileCode,
+  HardDrive,
+  Loader2,
+  Trash2,
+} from 'lucide-react';
+import {
+  downloadOfflineHtml,
+  downloadRiaSourceZip,
+  getOpenSourceManifest,
+} from '../lib/sourceExporter';
+import { idbStore } from '../lib/indexedDb';
+import { initRiaWasm } from '../lib/riaLocalEngine';
+import type {
+  DownloadedModelMeta,
+  RiaBrainManifest,
+  SourceReleaseItem,
+} from '../lib/types';
+
+interface SourceOfflineViewProps {
+  releases: SourceReleaseItem[];
+  isSignedIn: boolean;
+  availableModels: RiaBrainManifest[];
+  downloadedModels: DownloadedModelMeta[];
+  cloudPictureCount: number;
+  activeLocalVersion: string | null;
+  onDownloadModel: (manifest: RiaBrainManifest) => Promise<void>;
+  onDeleteDownloadedModel: (version: string) => Promise<void>;
+  onSelectModelForChat: (version: string) => Promise<void>;
+  onPublishRelease: (notes: string, version: string) => Promise<void>;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function SourceOfflineView({
+  releases,
+  isSignedIn,
+  availableModels,
+  downloadedModels,
+  cloudPictureCount,
+  activeLocalVersion,
+  onDownloadModel,
+  onDeleteDownloadedModel,
+  onSelectModelForChat,
+  onPublishRelease,
+}: SourceOfflineViewProps) {
+  const manifest = getOpenSourceManifest();
+  const [selectedPath, setSelectedPath] = useState(manifest[0].path);
+  const [wasmReady, setWasmReady] = useState<boolean | null>(null);
+  const [idbBytes, setIdbBytes] = useState<number>(0);
+  const [version, setVersion] = useState('1.0.0');
+  const [notes, setNotes] = useState('Initial MIT release with browser WASM memory, IndexedDB persistence, API keys, and Paystack billing.');
+  const [publishing, setPublishing] = useState(false);
+  const [downloadingVer, setDownloadingVer] = useState<string | null>(null);
+  const [modelNotice, setModelNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    initRiaWasm().then(setWasmReady);
+    idbStore.estimateUsageBytes().then(setIdbBytes);
+  }, [downloadedModels.length]);
+
+  const selectedFile = manifest.find((f) => f.path === selectedPath) || manifest[0];
+  const downloadedByVersion = new Map(downloadedModels.map((m) => [m.version, m]));
+
+  // Merge cloud manifests + any locally-only downloaded versions so users always see every model
+  const mergedVersions = new Map<string, { manifest?: RiaBrainManifest; downloaded?: DownloadedModelMeta }>();
+  for (const m of availableModels) {
+    mergedVersions.set(m.version, { manifest: m, downloaded: downloadedByVersion.get(m.version) });
+  }
+  for (const d of downloadedModels) {
+    if (!mergedVersions.has(d.version)) {
+      mergedVersions.set(d.version, { downloaded: d });
+    }
+  }
+  const modelRows = Array.from(mergedVersions.entries()).sort((a, b) => {
+    const tA = a[1].manifest?.updatedAt || a[1].downloaded?.downloadedAt || 0;
+    const tB = b[1].manifest?.updatedAt || b[1].downloaded?.downloadedAt || 0;
+    return tB - tA;
+  });
+
+  const handleDownload = async (m: RiaBrainManifest) => {
+    setDownloadingVer(m.version);
+    setModelNotice(null);
+    try {
+      await onDownloadModel(m);
+      setModelNotice(
+        `Downloaded ria-core v${m.version}${cloudPictureCount > 0 ? ` + ${cloudPictureCount} trained picture(s)` : ''} into IndexedDB for offline use.`
+      );
+    } catch (err) {
+      setModelNotice(err instanceof Error ? err.message : `Failed to download v${m.version}.`);
+    } finally {
+      setDownloadingVer(null);
+    }
+  };
+
+  const handlePublish = async () => {
+    if (!version.trim() || !notes.trim()) return;
+    setPublishing(true);
+    try {
+      await onPublishRelease(notes.trim(), version.trim());
+    } finally {
+      setPublishing(false);
+    }
+  };
+
+  return (
+    <div className="max-w-6xl mx-auto px-6 py-8 space-y-8">
+      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-5">
+        <div>
+          <h1 className="font-display text-2xl font-semibold text-slate-900 dark:text-white">
+            Open Source & Offline Runtime
+          </h1>
+          <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
+            Keep the app fast by running on Cloud Brain, or download specific ria-core versions into IndexedDB for offline use.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={downloadOfflineHtml}
+            className="h-9 px-4 inline-flex items-center gap-1.5 text-xs font-medium bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 hover:border-blue-500 rounded-lg text-slate-800 dark:text-slate-100 whitespace-nowrap"
+          >
+            <FileCode className="w-3.5 h-3.5" />
+            Download offline HTML
+          </button>
+          <button
+            type="button"
+            onClick={downloadRiaSourceZip}
+            className="h-9 px-4 inline-flex items-center gap-1.5 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg whitespace-nowrap"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Download source ZIP
+          </button>
+        </div>
+      </div>
+
+      {/* Downloadable ria-core Models (IndexedDB) */}
+      <section className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+              <Cpu className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+              Downloadable ria-core models (IndexedDB)
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Models are NOT loaded on startup so the frontend stays lightweight and fast. Downloading is optional—you can always use the Cloud Brain or download one or more versions to switch between inside Chat.
+            </p>
+          </div>
+          <span className="text-xs text-slate-500 tabular-nums whitespace-nowrap">
+            {downloadedModels.length} downloaded
+          </span>
+        </div>
+
+        {modelNotice && (
+          <div className="px-3.5 py-2.5 text-xs rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-blue-800 dark:text-blue-200">
+            {modelNotice}
+          </div>
+        )}
+
+        {modelRows.length === 0 ? (
+          <div className="py-8 text-center text-sm text-slate-500 border border-dashed border-slate-200 dark:border-slate-800 rounded-lg">
+            {isSignedIn
+              ? 'No cloud model checkpoints have been published yet. Ask the Admin to train & deploy a version in Brain & Training.'
+              : 'Sign in with Google to browse and download published ria-core model versions.'}
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+            {modelRows.map(([ver, entry]) => {
+              const isDownloaded = Boolean(entry.downloaded);
+              const isActive = activeLocalVersion === ver;
+              const isBusy = downloadingVer === ver;
+              const params = entry.manifest?.parameterCount ?? entry.downloaded?.parameterCount ?? 0;
+              const qaCount = entry.manifest?.qaCount ?? entry.downloaded?.qaCount ?? 0;
+              const estBytes = entry.downloaded?.sizeBytes;
+              return (
+                <div
+                  key={ver}
+                  className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white dark:bg-[#111827]"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-sm font-semibold text-slate-900 dark:text-white">
+                        ria-core v{ver}
+                      </span>
+                      <span className="text-[11px] font-medium text-slate-500">
+                        {isDownloaded
+                          ? `Downloaded · ${formatBytes(estBytes || 0)}`
+                          : `Cloud only · ${entry.manifest?.shardCount || 1} shard(s)`}
+                      </span>
+                      {isActive && (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                          <Check className="w-3 h-3" />
+                          Selected in Chat
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                      {params.toLocaleString()} params · {qaCount.toLocaleString()} trained items
+                      {isDownloaded && (entry.downloaded?.pictureCount ?? 0) > 0
+                        ? ` · ${entry.downloaded!.pictureCount} picture(s) bundled`
+                        : !isDownloaded && cloudPictureCount > 0
+                          ? ` · bundles ${cloudPictureCount} picture(s)`
+                          : ''}
+                      {entry.manifest?.notes ? ` · ${entry.manifest.notes}` : ''}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    {isDownloaded ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => onSelectModelForChat(ver)}
+                          className={`h-8 px-3 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                            isActive
+                              ? 'bg-emerald-600 text-white'
+                              : 'bg-blue-600 hover:bg-blue-700 text-white'
+                          }`}
+                        >
+                          {isActive ? 'Open in Chat' : 'Use in Chat'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteDownloadedModel(ver)}
+                          className="h-8 px-2.5 text-xs border border-slate-200 dark:border-slate-700 rounded-md text-slate-600 dark:text-slate-300 hover:text-rose-500 hover:border-rose-300 transition-colors"
+                          title="Delete from IndexedDB"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </>
+                    ) : (
+                      entry.manifest && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleDownload(entry.manifest!)}
+                          className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium bg-slate-900 dark:bg-white text-white dark:text-slate-900 rounded-md hover:opacity-90 disabled:opacity-50 whitespace-nowrap"
+                        >
+                          {isBusy ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Download className="w-3.5 h-3.5" />
+                          )}
+                          {isBusy ? 'Downloading...' : 'Download'}
+                        </button>
+                      )
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Browser Runtime Snapshot */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+        <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-1.5">
+          <div className="text-xs text-slate-500">WebAssembly kernel</div>
+          <div className="font-display text-lg font-semibold text-slate-900 dark:text-white">
+            {wasmReady === null ? 'Checking...' : wasmReady ? 'Compiled & ready' : 'JS fallback active'}
+          </div>
+          <div className="text-xs text-slate-500">Cosine similarity & token scoring</div>
+        </div>
+        <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-1.5">
+          <div className="text-xs text-slate-500">Browser IndexedDB usage</div>
+          <div className="font-display text-lg font-semibold text-slate-900 dark:text-white tabular-nums">
+            {formatBytes(idbBytes)}
+          </div>
+          <div className="text-xs text-slate-500 flex items-center gap-1">
+            <HardDrive className="w-3 h-3" />
+            {downloadedModels.length} offline model(s) cached
+          </div>
+        </div>
+        <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-1.5">
+          <div className="text-xs text-slate-500">License</div>
+          <div className="font-display text-lg font-semibold text-slate-900 dark:text-white">MIT Open Source</div>
+          <div className="text-xs text-slate-500">Use, customize, or self-host freely</div>
+        </div>
+      </div>
+
+      {/* Interactive Source Explorer */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden bg-white dark:bg-[#111827]">
+        <div className="lg:col-span-4 border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
+          {manifest.map((file) => (
+            <button
+              key={file.path}
+              type="button"
+              onClick={() => setSelectedPath(file.path)}
+              className={`w-full text-left px-4 py-3 transition-colors ${
+                selectedPath === file.path
+                  ? 'bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
+                  : 'hover:bg-slate-50 dark:hover:bg-slate-800/40 text-slate-700 dark:text-slate-300'
+              }`}
+            >
+              <div className="font-mono text-xs font-medium">{file.path}</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 line-clamp-1">{file.description}</div>
+            </button>
+          ))}
+        </div>
+        <div className="lg:col-span-8 bg-slate-950 text-slate-200 p-4 overflow-auto max-h-[420px]">
+          <div className="text-xs font-mono text-slate-400 pb-2 mb-3 border-b border-slate-800">
+            {selectedFile.path}
+          </div>
+          <pre className="text-xs font-mono whitespace-pre-wrap">{selectedFile.content}</pre>
+        </div>
+      </div>
+
+      {/* Firebase Source Release Manifest */}
+      <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+              Publish release manifest to Firebase
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Store public release metadata in Firestore so global deployments can inspect versioned ria builds.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={!isSignedIn || publishing}
+            onClick={handlePublish}
+            className="h-9 px-4 inline-flex items-center gap-1.5 text-xs font-medium bg-slate-900 dark:bg-white text-white dark:text-slate-900 rounded-lg disabled:opacity-50"
+          >
+            <CloudUpload className="w-3.5 h-3.5" />
+            {publishing ? 'Publishing...' : 'Publish release'}
+          </button>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+          <input
+            value={version}
+            onChange={(e) => setVersion(e.target.value)}
+            placeholder="1.0.0"
+            className="h-9 px-3 text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+          />
+          <input
+            value={notes}
+            onChange={(e) => setNotes(e.target.value)}
+            placeholder="Release notes"
+            className="md:col-span-3 h-9 px-3 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+          />
+        </div>
+
+        {releases.length > 0 && (
+          <div className="border-t border-slate-100 dark:border-slate-800 pt-3 divide-y divide-slate-100 dark:divide-slate-800">
+            {releases.map((rel) => (
+              <div key={rel.id} className="py-2.5 flex items-center justify-between gap-4 text-xs">
+                <div>
+                  <span className="font-mono font-semibold text-slate-900 dark:text-white">v{rel.version}</span>
+                  <span className="text-slate-500 ml-2">{rel.license} · {rel.runtime}</span>
+                  <p className="text-slate-600 dark:text-slate-400 mt-0.5">{rel.notes}</p>
+                </div>
+                <span className="text-slate-400 tabular-nums shrink-0">{rel.fileCount} files</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,284 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account profile, active plan limits, and token wallet metrics.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 200 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "planId": { "type": "string", "enum": ["starter", "developer", "scale", "enterprise"] },
+        "monthlyTokenLimit": { "type": "number" },
+        "tokensUsed": { "type": "number" },
+        "creditBalanceUsd": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "planId", "monthlyTokenLimit", "tokensUsed", "creditBalanceUsd", "createdAt", "updatedAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "Synced chat session metadata for ria workspace.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 160 },
+        "mode": { "type": "string", "enum": ["cloud", "local"] },
+        "thinkingLevel": { "type": "string", "enum": ["minimal", "low", "medium", "high"] },
+        "model": { "type": "string", "maxLength": 64 },
+        "messageCount": { "type": "number" },
+        "tokenCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "mode", "thinkingLevel", "model", "messageCount", "tokenCount", "createdAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Individual message inside a synced conversation subcollection.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "conversationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["user", "assistant"] },
+        "content": { "type": "string", "maxLength": 32000 },
+        "model": { "type": "string", "maxLength": 64 },
+        "thinkingSummary": { "type": "string", "maxLength": 8000 },
+        "tokens": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "conversationId", "role", "content", "model", "tokens", "createdAt"]
+    },
+    "MemoryItem": {
+      "title": "MemoryItem",
+      "description": "Learned fact, note, or document excerpt indexed by ria.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 160 },
+        "content": { "type": "string", "maxLength": 20000 },
+        "category": { "type": "string", "enum": ["fact", "preference", "document", "code", "contact", "email"] },
+        "sourceType": { "type": "string", "enum": ["manual", "chat", "file", "workspace"] },
+        "tokenEstimate": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "content", "category", "sourceType", "tokenEstimate", "createdAt", "updatedAt"]
+    },
+    "ApiKeyRecord": {
+      "title": "ApiKeyRecord",
+      "description": "Developer API key metadata storing only SHA-256 hash and prefix (never plaintext secrets).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 100 },
+        "keyPrefix": { "type": "string", "maxLength": 24 },
+        "keyHash": { "type": "string", "maxLength": 128, "pattern": "^[a-f0-9]+$" },
+        "rpmLimit": { "type": "number" },
+        "tpmLimit": { "type": "number" },
+        "dailyTokenLimit": { "type": "number" },
+        "totalRequests": { "type": "number" },
+        "totalTokens": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "revoked"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "keyPrefix", "keyHash", "rpmLimit", "tpmLimit", "dailyTokenLimit", "totalRequests", "totalTokens", "status", "createdAt", "updatedAt"]
+    },
+    "UsageLog": {
+      "title": "UsageLog",
+      "description": "Token metering ledger record logged in real-time per inference request.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "source": { "type": "string", "enum": ["chat", "api", "sandbox", "audio", "image", "local"] },
+        "keyPrefix": { "type": "string", "maxLength": 24 },
+        "model": { "type": "string", "maxLength": 64 },
+        "inputTokens": { "type": "number" },
+        "outputTokens": { "type": "number" },
+        "thinkingTokens": { "type": "number" },
+        "totalTokens": { "type": "number" },
+        "costUsd": { "type": "number" },
+        "latencyMs": { "type": "number" },
+        "status": { "type": "string", "enum": ["ok", "rate_limited", "error"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "source", "model", "inputTokens", "outputTokens", "thinkingTokens", "totalTokens", "costUsd", "latencyMs", "status", "createdAt"]
+    },
+    "TransactionRecord": {
+      "title": "TransactionRecord",
+      "description": "Paystack billing and subscription payment log.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reference": { "type": "string", "maxLength": 120, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "amountNgn": { "type": "number" },
+        "amountUsd": { "type": "number" },
+        "currency": { "type": "string", "enum": ["NGN", "USD"] },
+        "planId": { "type": "string", "enum": ["starter", "developer", "scale", "enterprise", "topup"] },
+        "tokensCredited": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "success", "failed"] },
+        "channel": { "type": "string", "maxLength": 40 },
+        "description": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "reference", "amountNgn", "amountUsd", "currency", "planId", "tokensCredited", "status", "channel", "description", "createdAt", "updatedAt"]
+    },
+    "SourceRelease": {
+      "title": "SourceRelease",
+      "description": "Non-PII open-source ria release manifest hosted in Firestore for global deployment.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "version": { "type": "string", "maxLength": 32 },
+        "license": { "type": "string", "maxLength": 32 },
+        "runtime": { "type": "string", "maxLength": 64 },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "fileCount": { "type": "number" },
+        "isPublic": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "version", "license", "runtime", "notes", "fileCount", "isPublic", "createdAt"]
+    },
+    "RiaBrainManifest": {
+      "title": "RiaBrainManifest",
+      "description": "Metadata manifest for the admin-trained global ria neural brain stored in Firestore.",
+      "type": "object",
+      "properties": {
+        "version": { "type": "string", "maxLength": 32 },
+        "architecture": { "type": "string", "maxLength": 80 },
+        "epochs": { "type": "number" },
+        "finalLoss": { "type": "number" },
+        "lossHistory": { "type": "string", "maxLength": 4000 },
+        "vocabSize": { "type": "number" },
+        "parameterCount": { "type": "number" },
+        "ngramCount": { "type": "number" },
+        "qaCount": { "type": "number" },
+        "shardCount": { "type": "number" },
+        "trainedBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "isPublic": { "type": "boolean" },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["version", "architecture", "epochs", "finalLoss", "lossHistory", "vocabSize", "parameterCount", "ngramCount", "qaCount", "shardCount", "trainedBy", "isPublic", "notes", "updatedAt"]
+    },
+    "RiaBrainShard": {
+      "title": "RiaBrainShard",
+      "description": "Serialized weight/ngram/vocabulary shard of ria's cloud-hosted brain.",
+      "type": "object",
+      "properties": {
+        "version": { "type": "string", "maxLength": 32 },
+        "shardIndex": { "type": "number" },
+        "payload": { "type": "string", "maxLength": 700000 },
+        "isPublic": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["version", "shardIndex", "payload", "isPublic", "updatedAt"]
+    },
+    "RiaTrainingSample": {
+      "title": "RiaTrainingSample",
+      "description": "Admin-only curated training document or Q&A pair used to train ria's global brain.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "kind": { "type": "string", "enum": ["qa", "document", "dialog", "code"] },
+        "prompt": { "type": "string", "maxLength": 8000 },
+        "response": { "type": "string", "maxLength": 20000 },
+        "intent": { "type": "string", "maxLength": 64 },
+        "source": { "type": "string", "enum": ["admin", "usage", "starter"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "kind", "prompt", "response", "intent", "source", "createdAt", "updatedAt"]
+    },
+    "LearningQueueItem": {
+      "title": "LearningQueueItem",
+      "description": "Real-time usage learning candidate awaiting Admin review before merging into ria's cloud brain.",
+      "type": "object",
+      "properties": {
+        "submittedBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "prompt": { "type": "string", "maxLength": 4000 },
+        "response": { "type": "string", "maxLength": 12000 },
+        "feedback": { "type": "string", "enum": ["positive", "correction", "usage"] },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["submittedBy", "prompt", "response", "feedback", "status", "createdAt", "updatedAt"]
+    },
+    "RiaPictureSample": {
+      "title": "RiaPictureSample",
+      "description": "Trained vector/raster picture entry stored separately from model shards so training assets never exceed Firestore's 1 MB model document cap.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 120 },
+        "tags": { "type": "string", "maxLength": 500 },
+        "svg": { "type": "string", "maxLength": 250000 },
+        "css": { "type": "string", "maxLength": 350000 },
+        "description": { "type": "string", "maxLength": 400 },
+        "isPublic": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "tags", "svg", "css", "description", "isPublic", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-isolated user profile and token balance."
+    },
+    "/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "Owner-isolated chat conversation metadata."
+    },
+    "/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Owner-isolated messages belonging to a conversation."
+    },
+    "/memories/{memoryId}": {
+      "schema": { "$ref": "#/entities/MemoryItem" },
+      "description": "Owner-isolated learned memory entries."
+    },
+    "/apiKeys/{keyId}": {
+      "schema": { "$ref": "#/entities/ApiKeyRecord" },
+      "description": "Owner-isolated developer API key metadata."
+    },
+    "/usageLogs/{logId}": {
+      "schema": { "$ref": "#/entities/UsageLog" },
+      "description": "Owner-isolated real-time token usage logs."
+    },
+    "/transactions/{txId}": {
+      "schema": { "$ref": "#/entities/TransactionRecord" },
+      "description": "Owner-isolated Paystack billing transaction logs."
+    },
+    "/sourceReleases/{releaseId}": {
+      "schema": { "$ref": "#/entities/SourceRelease" },
+      "description": "Public open-source ria release manifests hosted in Firestore."
+    },
+    "/riaBrain/{brainId}": {
+      "schema": { "$ref": "#/entities/RiaBrainManifest" },
+      "description": "Global cloud-hosted ria neural brain manifest (Admin-only write)."
+    },
+    "/riaBrainShards/{shardId}": {
+      "schema": { "$ref": "#/entities/RiaBrainShard" },
+      "description": "Global cloud-hosted ria neural brain serialized weight shards (Admin-only write)."
+    },
+    "/riaTrainingData/{sampleId}": {
+      "schema": { "$ref": "#/entities/RiaTrainingSample" },
+      "description": "Admin-only curated training corpus for ria."
+    },
+    "/learningQueue/{itemId}": {
+      "schema": { "$ref": "#/entities/LearningQueueItem" },
+      "description": "Usage-learning queue submitted from chat and reviewed exclusively by Admin."
+    },
+    "/riaPictureTraining/{picId}": {
+      "schema": { "$ref": "#/entities/RiaPictureSample" },
+      "description": "Dedicated picture and SVG training collection separate from model weight shards."
+    }
+  }
+}
