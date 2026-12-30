@@ -1,18 +1,14 @@
 import { Download, HardDrive, KeyRound, ShieldCheck } from 'lucide-react';
-import { AuthForm } from './AuthForm';
 
 interface SignedOutScreenProps {
+  onOpenAuth: (mode: 'signin' | 'signup') => void;
   onContinueOffline: () => void;
 }
 
-export function SignedOutScreen({ onContinueOffline }: SignedOutScreenProps) {
-  const scrollToAuth = () => {
-    document.getElementById('email-auth-card')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  };
-
+export function SignedOutScreen({ onOpenAuth, onContinueOffline }: SignedOutScreenProps) {
   return (
     <div className="min-h-screen bg-[#F7F8FA] dark:bg-[#0B0F17] flex flex-col">
-      <header className="h-16 px-6 md:px-10 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-8 bg-white dark:bg-[#0F1623]">
+      <header className="h-16 px-6 md:px-10 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4 bg-white dark:bg-[#0F1623]">
         <span className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0">
           ria
         </span>
@@ -30,18 +26,27 @@ export function SignedOutScreen({ onContinueOffline }: SignedOutScreenProps) {
             Paystack Billing
           </a>
         </nav>
-        <button
-          type="button"
-          onClick={scrollToAuth}
-          className="px-4 py-2 text-xs font-medium bg-slate-900 dark:bg-white text-white dark:text-slate-900 rounded-lg hover:bg-slate-800 dark:hover:bg-slate-200 transition-colors whitespace-nowrap shrink-0"
-        >
-          Sign in
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => onOpenAuth('signin')}
+            className="px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap"
+          >
+            Log in
+          </button>
+          <button
+            type="button"
+            onClick={() => onOpenAuth('signup')}
+            className="px-3.5 py-2 text-xs font-medium bg-slate-900 dark:bg-white text-white dark:text-slate-900 rounded-lg hover:bg-slate-800 dark:hover:bg-slate-200 transition-colors whitespace-nowrap"
+          >
+            Sign up
+          </button>
+        </div>
       </header>
 
-      <main className="flex-1 max-w-6xl w-full mx-auto px-6 md:px-10 py-10 md:py-14 flex flex-col gap-12">
-        <section className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-          <div className="lg:col-span-6 flex flex-col justify-center gap-5">
+      <main className="flex-1 max-w-6xl w-full mx-auto px-6 md:px-10 py-10 md:py-16 flex flex-col gap-12">
+        <section className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
+          <div className="lg:col-span-6 flex flex-col justify-center gap-6">
             <div className="flex items-center gap-3">
               <img
                 src="/src/assets/images/ria_assistant_emblem_1798555468376.jpg"
@@ -65,8 +70,22 @@ export function SignedOutScreen({ onContinueOffline }: SignedOutScreenProps) {
             <div className="flex flex-wrap items-center gap-3 pt-1">
               <button
                 type="button"
+                onClick={() => onOpenAuth('signin')}
+                className="h-[44px] px-5 text-sm font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                Log in
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenAuth('signup')}
+                className="h-[44px] px-5 text-sm font-medium bg-slate-900 dark:bg-white text-white dark:text-slate-900 rounded-lg hover:bg-slate-800 dark:hover:bg-slate-200 transition-colors whitespace-nowrap shrink-0"
+              >
+                Sign up
+              </button>
+              <button
+                type="button"
                 onClick={onContinueOffline}
-                className="h-[44px] px-5 text-sm font-medium text-slate-900 dark:text-white bg-white dark:bg-[#131b2b] border border-slate-300 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+                className="h-[44px] px-5 text-sm font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-[#131b2b] border border-slate-300 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
               >
                 Chat with ria (no sign-in)
               </button>
@@ -77,8 +96,13 @@ export function SignedOutScreen({ onContinueOffline }: SignedOutScreenProps) {
             </p>
           </div>
 
-          <div id="email-auth-card" className="lg:col-span-6 w-full max-w-md lg:ml-auto space-y-4">
-            <AuthForm />
+          <div className="lg:col-span-6 rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-200 dark:bg-slate-900 min-h-[280px]">
+            <img
+              src="/src/assets/images/ria_workspace_hero_1798555468117.jpg"
+              alt="Frosted glass and brushed aluminum layered architecture representing ria"
+              referrerPolicy="no-referrer"
+              className="w-full h-full object-cover"
+            />
           </div>
         </section>
 

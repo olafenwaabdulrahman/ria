@@ -99,6 +99,7 @@ function WorkspaceApp() {
   const [user, setUser] = useState<User | null>(null);
   const [offlineGuest, setOfflineGuest] = useState(false);
   const [showAuthModal, setShowAuthModal] = useState(false);
+  const [authModalMode, setAuthModalMode] = useState<'signin' | 'signup'>('signin');
   const [verifyNotice, setVerifyNotice] = useState<string | null>(null);
   const [checkingVerify, setCheckingVerify] = useState(false);
   const [authTick, setAuthTick] = useState(0);
@@ -646,7 +647,8 @@ function WorkspaceApp() {
     return unsub;
   }, [authTick]);
 
-  const handleOpenSignIn = () => {
+  const handleOpenSignIn = (modeChoice: 'signin' | 'signup' = 'signin') => {
+    setAuthModalMode(modeChoice);
     setShowAuthModal(true);
   };
 
@@ -1620,18 +1622,54 @@ function WorkspaceApp() {
     );
   }
 
+  const authModal = showAuthModal ? (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60"
+      onClick={() => setShowAuthModal(false)}
+    >
+      <div
+        className="w-full max-w-sm bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 shadow-xl space-y-3"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+            {authModalMode === 'signup' ? 'Create ria account' : 'Log in to ria'}
+          </h2>
+          <button
+            type="button"
+            onClick={() => setShowAuthModal(false)}
+            aria-label="Close sign-in dialog"
+            className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+        <AuthForm
+          key={authModalMode}
+          compact
+          defaultMode={authModalMode}
+          onSuccess={() => setShowAuthModal(false)}
+        />
+      </div>
+    </div>
+  ) : null;
+
   if (!user && !offlineGuest) {
     return (
-      <SignedOutScreen
-        onContinueOffline={() => {
-          setOfflineGuest(true);
-          setMode('cloud');
-          setSelectedModelKey('cloud:ria-core');
-          setConversations([]);
-          setActiveConversationId(null);
-          setMessages([]);
-        }}
-      />
+      <>
+        <SignedOutScreen
+          onOpenAuth={(choice) => handleOpenSignIn(choice)}
+          onContinueOffline={() => {
+            setOfflineGuest(true);
+            setMode('cloud');
+            setSelectedModelKey('cloud:ria-core');
+            setConversations([]);
+            setActiveConversationId(null);
+            setMessages([]);
+          }}
+        />
+        {authModal}
+      </>
     );
   }
 
@@ -1699,7 +1737,7 @@ function WorkspaceApp() {
           ) : (
             <button
               type="button"
-              onClick={handleOpenSignIn}
+              onClick={() => handleOpenSignIn('signin')}
               className="w-full h-8 px-2.5 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-md"
             >
               Sign in / Create account
@@ -1821,7 +1859,7 @@ function WorkspaceApp() {
               onLoadLocalPictures={handleLoadLocalPictures}
               onGoToDownloads={() => setActiveView('source')}
               isGuest={!user}
-              onSignIn={handleOpenSignIn}
+              onSignIn={() => handleOpenSignIn('signin')}
               onModeChange={setMode}
               onSelectConversation={setActiveConversationId}
               onNewConversation={() => {
@@ -1929,32 +1967,7 @@ function WorkspaceApp() {
         </main>
       </div>
 
-      {showAuthModal && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60"
-          onClick={() => setShowAuthModal(false)}
-        >
-          <div
-            className="w-full max-w-sm bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 shadow-xl space-y-3"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
-                Sign in to ria
-              </h2>
-              <button
-                type="button"
-                onClick={() => setShowAuthModal(false)}
-                aria-label="Close sign-in dialog"
-                className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <AuthForm compact onSuccess={() => setShowAuthModal(false)} />
-          </div>
-        </div>
-      )}
+      {authModal}
     </div>
   );
 }
