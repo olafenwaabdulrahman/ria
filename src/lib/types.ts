@@ -1,3 +1,5 @@
+import type { ImageAnalysis } from './riaMultimodal';
+
 export type ThinkingLevel = 'minimal' | 'low' | 'medium' | 'high';
 export type RuntimeMode = 'cloud' | 'local';
 export type PlanId = 'starter' | 'developer' | 'scale' | 'enterprise';
@@ -12,6 +14,7 @@ export interface Attachment {
   dataBase64: string;
   textContent?: string;
   previewUrl?: string;
+  imageAnalysis?: ImageAnalysis;
 }
 
 export interface GeneratedFile {
@@ -161,6 +164,8 @@ export interface RiaBrainManifest {
   trainedBy: string;
   isPublic: boolean;
   notes: string;
+  weightsUrl?: string;
+  storageBackend?: 'firestore-shards' | 'firebase-storage' | 'cloudflare-r2' | 'supabase' | 'github-release' | 'custom-url';
   updatedAt: number;
 }
 
@@ -181,7 +186,7 @@ export interface LearningQueueItem {
   submittedBy: string;
   prompt: string;
   response: string;
-  feedback: 'positive' | 'correction' | 'usage';
+  feedback: 'positive' | 'correction' | 'usage' | 'unknown';
   status: 'pending' | 'approved' | 'rejected';
   createdAt: number;
   updatedAt: number;

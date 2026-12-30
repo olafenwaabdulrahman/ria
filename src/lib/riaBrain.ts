@@ -5,7 +5,23 @@ import {
   resolveMultiTurnResponse,
   type ChatTurn,
 } from './riaContext';
-import type { Attachment, GeneratedFile, MemoryEntry, RiaPictureSample, RiaTrainingSample } from './types';
+import { analyzeFileContent } from './riaMultimodal';
+import {
+  fastTokenize,
+  synthesizeCreativeFile,
+  synthesizeCreativeSvg,
+  synthesizeIntelligentResponse,
+  thinkingToTemperature,
+  understandPrompt,
+} from './riaThinking';
+import type {
+  Attachment,
+  GeneratedFile,
+  MemoryEntry,
+  RiaPictureSample,
+  RiaTrainingSample,
+  ThinkingLevel,
+} from './types';
 
 export const ADMIN_EMAIL = 'mulikatolafenwa822@gmail.com';
 export const INPUT_DIM = 64;
@@ -32,6 +48,7 @@ export interface RiaBrainWeights {
   W2: number[]; // hiddenDim * numIntents
   b2: number[]; // numIntents
   ngrams: Record<string, Array<[string, number]>>;
+  trigrams?: Record<string, Array<[string, number]>>;
   knowledge: RiaBrainKnowledgeItem[];
   trainingStats: {
     epochs: number;
@@ -56,35 +73,35 @@ export const STARTER_TRAINING_CORPUS: Array<{
     intent: 'identity',
     prompt: 'who are you what is your name what is ria',
     response:
-      'I am **ria**, an independent open-source JavaScript neural language model built to run both in your browser (via WebAssembly and IndexedDB) and synced from the cloud database. My neural weights are trained exclusively by my Admin and continuously improve from approved usage feedback.',
+      'I am **ria**, an independent open-source JavaScript neural language model built to run both in your browser (via WebAssembly and IndexedDB) and synced from the cloud. My neural weights are trained by my Admin and keep learning from approved corrections and new topics.',
   },
   {
     kind: 'dialog',
     intent: 'greeting',
     prompt: 'hello hi hey good morning good afternoon good evening',
     response:
-      'Hello! I am ria, running directly on my own trained neural brain. Ask me anything I have learned, attach a file to inspect, or ask me to generate a downloadable file or diagram.',
+      'Hello! I am ria, running directly on my own trained neural brain. Ask me a question, share an image or file to analyze, or ask me to create a file or visual.',
   },
   {
     kind: 'qa',
     intent: 'capabilities',
     prompt: 'what can you do features capabilities help',
     response:
-      'I run natively on a pure-JavaScript neural network (MLP intent classifier + n-gram sequence generator + WebAssembly cosine-similarity retriever). I can answer questions from my trained knowledge, inspect text/CSV/JSON/code files, generate downloadable HTML/CSV/JSON/JS files, draw procedural SVG diagrams, learn from usage, and run 100% offline with IndexedDB.',
+      'I combine a pure-JavaScript neural intent classifier, trigram/bigram temperature-sampled generation, and fast vector retrieval. I can reason across turns, inspect uploaded images (dimensions, palette, brightness, detail, SVG structure) and files (CSV, JSON, code, Markdown), create tailored HTML/CSS/JS/TS/JSON/CSV/MD files and SVG/PNG visuals, and run fully offline with IndexedDB.',
   },
   {
     kind: 'qa',
     intent: 'training',
     prompt: 'how are you trained how does learning work admin training',
     response:
-      'My neural weights, vocabulary, n-gram transitions, and knowledge index are stored as shards in Firestore. Only the verified Admin can edit the training corpus, review items in the Usage Learning Queue, run backpropagation training epochs, and deploy a new brain checkpoint to the cloud.',
+      'My neural weights, vocabulary, n-gram transitions, and knowledge index are compiled by the Admin inside the **Training Platform**. Whenever I encounter a prompt I do not understand well yet, it is queued privately for the Admin to teach me so I handle it accurately in the future.',
   },
   {
     kind: 'qa',
     intent: 'offline',
     prompt: 'how does offline mode work webassembly wasm indexeddb',
     response:
-      'Once my trained brain weights are loaded from Firestore, they are cached inside your browser using IndexedDB. My WebAssembly kernel accelerates vector dot-product scoring so you can keep chatting, searching memories, and exporting files completely offline.',
+      'Once my trained brain weights are loaded, they are cached inside your browser using IndexedDB. My WebAssembly kernel accelerates vector dot-product scoring so you can keep chatting, searching memories, analyzing files, and creating exports completely offline.',
   },
   {
     kind: 'code',
@@ -103,38 +120,70 @@ export const STARTER_TRAINING_CORPUS: Array<{
   {
     kind: 'qa',
     intent: 'api_billing',
-    prompt: 'how do api keys rate limits and paystack billing work',
+    prompt: 'how do api keys rate limits and billing work',
     response:
-      'Developers can generate SHA-256 hashed `ria_live_` API keys with customizable RPM, TPM, and daily token quotas inside the **API & Sandbox** tab. Requests are metered in real time and billed through Paystack checkout and verification in the **Billing** tab.',
+      'Developers can generate SHA-256 hashed `ria_live_` API keys with customizable RPM, TPM, and daily token quotas inside the **API & Sandbox** tab. Serverless endpoints validate keys automatically and track live request and token usage.',
   },
   {
     kind: 'qa',
     intent: 'opensource',
     prompt: 'is ria open source can i download or host it',
     response:
-      'Yes! ria is MIT open source. Open **Source & Offline** to download the full source ZIP or standalone single-file offline HTML bundle, or deploy it globally with Firebase Hosting.',
+      'Yes! ria is MIT open source. Open **Source & Offline** to download the full source ZIP or standalone single-file offline HTML bundle, or deploy it globally on Netlify or Firebase Hosting.',
   },
   {
     kind: 'document',
     intent: 'architecture',
     prompt: 'explain ria brain architecture neural network mlp ngram',
     response:
-      'ria uses a compact hybrid architecture designed for fast browser inference and <1 MB cloud deployment:\n1. **64-dim hashed bag-of-ngrams encoder**\n2. **2-layer MLP classifier** (`64 -> 24 ReLU -> N intents`) trained with cross-entropy backpropagation\n3. **Order-2 interpolated n-gram language model** for continuation synthesis\n4. **WebAssembly vector similarity index** combining cloud-trained knowledge with personal IndexedDB memory.',
+      'ria uses a fast hybrid architecture designed for browser speed and portable cloud storage:\n1. **64-dim hashed bag-of-ngrams encoder** with cached document vectors\n2. **2-layer MLP classifier** (`64 -> 24 ReLU -> N intents`) trained with cross-entropy backpropagation\n3. **Order-3 trigram + order-2 bigram generator** with temperature and top-p sampling for varied phrasing\n4. **Multimodal analyzer & synthesizer** for images, CSV/JSON/code files, and creative SVG/HTML output.',
   },
 ];
 
+// Fast in-memory vector cache so repeated inference skips re-hashing the knowledge base
+interface CachedBrainIndex {
+  knowledgeLength: number;
+  version: string;
+  docVecs: Float32Array[];
+  docTokenSets: Set<string>[];
+  vocabSet: Set<string>;
+}
+const brainIndexCache = new WeakMap<RiaBrainWeights, CachedBrainIndex>();
+
+function getBrainIndex(brain: RiaBrainWeights): CachedBrainIndex {
+  const existing = brainIndexCache.get(brain);
+  if (
+    existing &&
+    existing.knowledgeLength === brain.knowledge.length &&
+    existing.version === brain.version
+  ) {
+    return existing;
+  }
+  const docVecs: Float32Array[] = [];
+  const docTokenSets: Set<string>[] = [];
+  for (const k of brain.knowledge) {
+    const docText = `${k.prompt} ${k.intent} ${k.response.slice(0, 220)}`;
+    docVecs.push(hashVector(docText));
+    docTokenSets.push(new Set(fastTokenize(docText)));
+  }
+  const index: CachedBrainIndex = {
+    knowledgeLength: brain.knowledge.length,
+    version: brain.version,
+    docVecs,
+    docTokenSets,
+    vocabSet: new Set(brain.vocab || []),
+  };
+  brainIndexCache.set(brain, index);
+  return index;
+}
+
 function tokenize(text: string): string[] {
-  return text
-    .toLowerCase()
-    .replace(/[^a-z0-9\s']/g, ' ')
-    .split(/\s+/)
-    .filter((t) => t.length > 0);
+  return fastTokenize(text);
 }
 
 function hashVector(text: string): Float32Array {
   const vec = new Float32Array(INPUT_DIM);
   const tokens = tokenize(text);
-  // Unigrams + bigrams for richer semantic signature
   for (let i = 0; i < tokens.length; i++) {
     const features = [tokens[i]];
     if (i + 1 < tokens.length) features.push(`${tokens[i]}_${tokens[i + 1]}`);
@@ -145,7 +194,7 @@ function hashVector(text: string): Float32Array {
         h = Math.imul(h, 16777619);
       }
       const idx = Math.abs(h) % INPUT_DIM;
-      vec[idx] += feat.includes('_') ? 0.6 : 1.0;
+      vec[idx] += feat.includes('_') ? 0.65 : 1.0;
     }
   }
   let norm = 0;
@@ -193,9 +242,9 @@ export function trainRiaBrain(
   const epochs = Math.max(5, Math.min(200, options.epochs ?? 45));
   const lr = options.learningRate ?? 0.22;
 
-  // Build vocabulary and bigram/trigram table from both prompts and responses
   const wordCounts = new Map<string, number>();
   const ngramCounts = new Map<string, Map<string, number>>();
+  const trigramCounts = new Map<string, Map<string, number>>();
   const intentSet = new Set<string>();
 
   for (const s of effectiveSamples) {
@@ -206,13 +255,20 @@ export function trainRiaBrain(
     }
     for (let i = 0; i < textTokens.length - 1; i++) {
       const k1 = textTokens[i];
-      if (!ngramCounts.has(k1)) ngramCounts.set(k1, new Map());
-      const m1 = ngramCounts.get(k1)!;
+      let m1 = ngramCounts.get(k1);
+      if (!m1) {
+        m1 = new Map();
+        ngramCounts.set(k1, m1);
+      }
       m1.set(textTokens[i + 1], (m1.get(textTokens[i + 1]) || 0) + 1);
+
       if (i < textTokens.length - 2) {
         const k2 = `${textTokens[i]} ${textTokens[i + 1]}`;
-        if (!ngramCounts.has(k2)) ngramCounts.set(k2, new Map());
-        const m2 = ngramCounts.get(k2)!;
+        let m2 = trigramCounts.get(k2);
+        if (!m2) {
+          m2 = new Map();
+          trigramCounts.set(k2, m2);
+        }
         m2.set(textTokens[i + 2], (m2.get(textTokens[i + 2]) || 0) + 1);
       }
     }
@@ -223,21 +279,29 @@ export function trainRiaBrain(
 
   const vocab = Array.from(wordCounts.entries())
     .sort((a, b) => b[1] - a[1])
-    .slice(0, 1200)
+    .slice(0, 1800)
     .map(([w]) => w);
 
   const intents = Array.from(intentSet);
   if (intents.length === 0) intents.push('general');
   const numIntents = intents.length;
 
-  // Compact ngrams (top 4 transitions per context, cap 1500 keys)
   const ngrams: Record<string, Array<[string, number]>> = {};
   let ngramTotal = 0;
-  for (const [ctx, nextMap] of Array.from(ngramCounts.entries()).slice(0, 1500)) {
+  for (const [ctx, nextMap] of Array.from(ngramCounts.entries()).slice(0, 1400)) {
+    const top = Array.from(nextMap.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5);
+    ngrams[ctx] = top;
+    ngramTotal += top.length;
+  }
+
+  const trigrams: Record<string, Array<[string, number]>> = {};
+  for (const [ctx, nextMap] of Array.from(trigramCounts.entries()).slice(0, 1200)) {
     const top = Array.from(nextMap.entries())
       .sort((a, b) => b[1] - a[1])
       .slice(0, 4);
-    ngrams[ctx] = top;
+    trigrams[ctx] = top;
     ngramTotal += top.length;
   }
 
@@ -258,7 +322,6 @@ export function trainRiaBrain(
   for (let i = 0; i < W1.length; i++) W1[i] = rand() * 2 * scale1;
   for (let i = 0; i < W2.length; i++) W2[i] = rand() * 2 * scale2;
 
-  // Precompute training tensors
   const trainX = effectiveSamples.map((s) => hashVector(`${s.prompt} ${s.kind}`));
   const trainY = effectiveSamples.map((s) => Math.max(0, intents.indexOf((s.intent || 'general').trim().toLowerCase())));
 
@@ -273,7 +336,6 @@ export function trainRiaBrain(
       const x = trainX[sIdx];
       const y = trainY[sIdx];
 
-      // Forward: hidden = ReLU(W1 * x + b1)
       for (let h = 0; h < HIDDEN_DIM; h++) {
         let sum = b1[h];
         const offset = h * INPUT_DIM;
@@ -283,7 +345,6 @@ export function trainRiaBrain(
         hidden[h] = sum > 0 ? sum : 0;
       }
 
-      // Forward: logits = W2 * hidden + b2
       for (let o = 0; o < numIntents; o++) {
         let sum = b2[o];
         const offset = o * HIDDEN_DIM;
@@ -296,7 +357,6 @@ export function trainRiaBrain(
       const probs = softmax(logits);
       totalLoss += -Math.log(Math.max(1e-7, probs[y]));
 
-      // Backprop output layer
       dHidden.fill(0);
       for (let o = 0; o < numIntents; o++) {
         const dLogit = probs[o] - (o === y ? 1 : 0);
@@ -308,7 +368,6 @@ export function trainRiaBrain(
         b2[o] -= lr * dLogit;
       }
 
-      // Backprop hidden layer (ReLU derivative)
       for (let h = 0; h < HIDDEN_DIM; h++) {
         if (hidden[h] <= 0) continue;
         const dh = dHidden[h];
@@ -326,7 +385,7 @@ export function trainRiaBrain(
   }
 
   const parameterCount = W1.length + b1.length + W2.length + b2.length + ngramTotal + vocab.length;
-  const knowledge: RiaBrainKnowledgeItem[] = effectiveSamples.slice(0, 250).map((s) => ({
+  const knowledge: RiaBrainKnowledgeItem[] = effectiveSamples.slice(0, 350).map((s) => ({
     id: s.id,
     kind: s.kind,
     intent: (s.intent || 'general').trim().toLowerCase(),
@@ -337,7 +396,7 @@ export function trainRiaBrain(
 
   return {
     version: options.version,
-    architecture: 'ria-core (MLP + N-Gram + WASM Vector Memory)',
+    architecture: 'ria-core v2 (MLP + Trigram/Bigram + Multimodal)',
     vocab,
     intents,
     inputDim: INPUT_DIM,
@@ -347,6 +406,7 @@ export function trainRiaBrain(
     W2: Array.from(W2, round4),
     b2: Array.from(b2, round4),
     ngrams,
+    trigrams,
     knowledge,
     trainingStats: {
       epochs,
@@ -397,41 +457,11 @@ function predictIntent(
   };
 }
 
-function generateFromNgrams(brain: RiaBrainWeights, prompt: string, maxWords = 38): string {
-  const pTokens = tokenize(prompt);
-  let w1 = '';
-  let w2 = '';
-  for (const t of pTokens) {
-    if (brain.ngrams[t]) {
-      w2 = t;
-      break;
-    }
-  }
-  if (!w2) {
-    const keys = Object.keys(brain.ngrams).filter((k) => !k.includes(' '));
-    if (keys.length === 0) return '';
-    w2 = keys[Math.abs(prompt.length * 7) % keys.length];
-  }
-  const out = [w2];
-  for (let i = 0; i < maxWords; i++) {
-    const biKey = w1 ? `${w1} ${w2}` : '';
-    const candidates = (biKey && brain.ngrams[biKey]) || brain.ngrams[w2];
-    if (!candidates || candidates.length === 0) break;
-    const next = candidates[i % candidates.length][0];
-    if (!next) break;
-    out.push(next);
-    w1 = w2;
-    w2 = next;
-  }
-  return out.join(' ');
-}
-
 function safeEvalArithmetic(expr: string): number | null {
   const cleaned = expr.replace(/\s+/g, '');
   if (!cleaned || !/^[0-9+\-*/().]+$/.test(cleaned) || !/[+\-*/]/.test(cleaned)) {
     return null;
   }
-  // Simple safe shunting-yard parser (no eval/Function)
   try {
     const tokens = cleaned.match(/\d+(?:\.\d+)?|[+\-*/()]/g);
     if (!tokens) return null;
@@ -533,71 +563,17 @@ export function matchTrainedPicture(
   };
 }
 
-export function synthesizeProceduralSvg(prompt: string): { title: string; svg: string; description: string; css: string } {
-  const lower = prompt.toLowerCase();
-  const safeTitle = prompt.replace(/[<>&"']/g, '').slice(0, 40) || 'ria Diagram';
-  const hasOcean = /fish|ocean|sea|water|wave|boat|ship/.test(lower);
-  const hasSun = /sun|morning|sunset|sunrise|sky|day|moon/.test(lower);
-  const hasTech = /chart|graph|diagram|architecture|llm|brain|network|code|ai|wasm/.test(lower);
-
-  if (hasOcean) {
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500" width="800" height="500">
-  <defs>
-    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#1e4976"/><stop offset="100%" stop-color="#7dd3fc"/></linearGradient>
-    <linearGradient id="sea" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#0284c7"/><stop offset="100%" stop-color="#0c4a6e"/></linearGradient>
-  </defs>
-  <rect width="800" height="350" fill="url(#sky)"/>
-  ${hasSun ? '<circle cx="620" cy="140" r="64" fill="#fed7aa" opacity="0.95"/><circle cx="620" cy="140" r="98" fill="#fdba74" opacity="0.25"/>' : '<circle cx="620" cy="120" r="46" fill="#fef08a" opacity="0.9"/>'}
-  <path d="M0 320 Q150 280 300 320 T600 320 T800 310 L800 500 L0 500 Z" fill="url(#sea)"/>
-  <path d="M0 365 Q200 330 400 365 T800 355 L800 500 L0 500 Z" fill="#0369a1" opacity="0.7"/>
-  <g transform="translate(360,210) rotate(-14)">
-    <ellipse cx="0" cy="0" rx="68" ry="20" fill="#0f766e"/>
-    <path d="M-64 0 L-108 -28 L-94 0 L-108 26 Z" fill="#14b8a6"/>
-    <path d="M-8 -8 L-58 -68 L30 -12 Z" fill="#99f6e4" opacity="0.88"/>
-    <path d="M-6 8 L-28 42 L18 12 Z" fill="#5eead4" opacity="0.7"/>
-    <circle cx="46" cy="-5" r="5" fill="#ffffff"/><circle cx="48" cy="-5" r="2.5" fill="#0f172a"/>
-  </g>
-  <path d="M235 322 Q290 250 350 220" stroke="#e0f2fe" stroke-width="3" stroke-dasharray="8 8" fill="none" opacity="0.7"/>
-  <text x="40" y="455" font-family="system-ui,sans-serif" font-size="18" font-weight="600" fill="#e0f2fe">${safeTitle}</text>
-</svg>`;
-    return {
-      title: safeTitle,
-      description: 'Generated natively by ria-core SVG engine (no external model).',
-      svg,
-      css: svgToCssSnippet(safeTitle, svg),
-    };
-  }
-
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500" width="800" height="500">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#f8fafc"/><stop offset="100%" stop-color="#dbeafe"/></linearGradient>
-    <linearGradient id="node" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#2563eb"/><stop offset="100%" stop-color="#1e293b"/></linearGradient>
-  </defs>
-  <rect width="800" height="500" fill="url(#bg)"/>
-  <circle cx="670" cy="95" r="88" fill="#2563eb" opacity="0.1"/>
-  <rect x="64" y="74" width="672" height="352" rx="20" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
-  <rect x="104" y="118" width="120" height="10" rx="5" fill="url(#node)"/>
-  <text x="104" y="168" font-family="system-ui,sans-serif" font-size="28" font-weight="700" fill="#0f172a">${safeTitle}</text>
-  <text x="104" y="198" font-family="system-ui,sans-serif" font-size="14" fill="#64748b">Synthesized natively by ria-core neural engine</text>
-  <rect x="104" y="250" width="160" height="82" rx="12" fill="#eff6ff" stroke="#93c5fd"/>
-  <text x="184" y="286" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" font-weight="600" fill="#1d4ed8">Encoder</text>
-  <text x="184" y="308" text-anchor="middle" font-family="monospace" font-size="11" fill="#475569">64-dim vector</text>
-  <line x1="264" y1="291" x2="318" y2="291" stroke="#64748b" stroke-width="2"/>
-  <rect x="318" y="250" width="164" height="82" rx="12" fill="#0f172a"/>
-  <text x="400" y="286" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" font-weight="600" fill="#ffffff">MLP + N-Gram</text>
-  <text x="400" y="308" text-anchor="middle" font-family="monospace" font-size="11" fill="#93c5fd">ria-core brain</text>
-  <line x1="482" y1="291" x2="536" y2="291" stroke="#64748b" stroke-width="2"/>
-  <rect x="536" y="250" width="160" height="82" rx="12" fill="#f8fafc" stroke="#94a3b8"/>
-  <text x="616" y="286" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" font-weight="600" fill="#0f172a">Output</text>
-  <text x="616" y="308" text-anchor="middle" font-family="monospace" font-size="11" fill="#475569">WASM + IDB</text>
-</svg>`;
+export function synthesizeProceduralSvg(
+  prompt: string,
+  options?: { seed?: number; learnedWords?: string[] }
+): { title: string; svg: string; description: string; css: string } {
+  const creative = synthesizeCreativeSvg(prompt, options);
+  const cleanSvg = sanitizeSvg(creative.svg);
   return {
-    title: safeTitle,
-    description: hasTech
-      ? 'Architecture graphic synthesized locally by ria-core.'
-      : 'Geometric vector visual synthesized locally by ria-core.',
-    svg,
-    css: svgToCssSnippet(safeTitle, svg),
+    title: creative.title,
+    description: creative.description,
+    svg: cleanSvg,
+    css: svgToCssSnippet(creative.title, cleanSvg),
   };
 }
 
@@ -607,10 +583,19 @@ export interface RiaBrainInferenceResult {
   thinkingSummary: string;
   predictedIntent: string;
   confidence: number;
+  isUnknown: boolean;
+  strategy?: string;
+  temperature?: number;
   generatedFiles: GeneratedFile[];
   visualSvg?: { title: string; svg: string; description: string; css?: string };
   tokens: { input: number; output: number; thinking: number; total: number };
   latencyMs: number;
+}
+
+export interface RiaInferenceOptions {
+  thinkingLevel?: ThinkingLevel;
+  temperature?: number;
+  seed?: number;
 }
 
 export async function inferWithRiaBrain(
@@ -619,88 +604,102 @@ export async function inferWithRiaBrain(
   personalMemories: MemoryEntry[],
   attachments: Attachment[] = [],
   history: ChatTurn[] = [],
-  trainedPictures: RiaPictureSample[] = []
+  trainedPictures: RiaPictureSample[] = [],
+  options: RiaInferenceOptions = {}
 ): Promise<RiaBrainInferenceResult> {
   const start = performance.now();
   const hasWasm = await initRiaWasm();
-  const lower = prompt.toLowerCase();
+  const thinkingLevel: ThinkingLevel = options.thinkingLevel || 'medium';
+  const temperature = options.temperature ?? thinkingToTemperature(thinkingLevel);
+  const understanding = understandPrompt(prompt);
   const generatedFiles: GeneratedFile[] = [];
   let visualSvg: RiaBrainInferenceResult['visualSvg'];
   const thoughts: string[] = [
-    `Engine: ria-core ${brain ? `v${brain.version}` : '(untrained)'} · WASM: ${hasWasm ? 'active' : 'JS fallback'} · History: ${history.length} turn(s)`,
+    `Engine: ria-core ${brain ? `v${brain.version}` : '(untrained)'} · WASM: ${hasWasm ? 'active' : 'JS'} · Temp: ${temperature.toFixed(2)} (${thinkingLevel})`,
   ];
 
-  // 1. Check arithmetic expressions natively
+  // 1. Safe arithmetic
   const strippedMath = prompt.replace(/^(?:what is|calculate|compute|solve|=)\s+/i, '').replace(/\?$/, '').trim();
   const mathVal = safeEvalArithmetic(strippedMath);
   if (mathVal !== null) {
-    const out = `**Result:** \`${mathVal}\`\n\nComputed natively by ria's expression engine from \`${strippedMath}\`.`;
+    const out = `**Result:** \`${mathVal}\`\n\nComputed natively by ria from \`${strippedMath}\`.`;
     const input = estimateTokenCount(prompt);
     const output = estimateTokenCount(out);
     return {
       text: out,
       model: brain ? `ria-core-v${brain.version}` : 'ria-core-untrained',
-      thinkingSummary: [...thoughts, `Parsed arithmetic safely: ${strippedMath} = ${mathVal}`].join('\n'),
+      thinkingSummary: [...thoughts, `Evaluated arithmetic safely: ${strippedMath} = ${mathVal}`].join('\n'),
       predictedIntent: 'math',
       confidence: 1,
+      isUnknown: false,
+      strategy: 'exact_match',
+      temperature,
       generatedFiles,
-      tokens: { input, output, thinking: 12, total: input + output + 12 },
+      tokens: { input, output, thinking: 10, total: input + output + 10 },
       latencyMs: Math.max(1, Math.round(performance.now() - start)),
     };
   }
 
-  // 2. Inspect attachments natively
-  const attachmentNotes: string[] = [];
+  // 2. Multimodal attachment understanding (images + structured files)
+  const attachmentSections: string[] = [];
   if (attachments.length > 0) {
-    thoughts.push(`Inspecting ${attachments.length} attachment(s) natively without external APIs.`);
+    thoughts.push(`Analyzing ${attachments.length} attachment(s) natively in browser.`);
     for (const att of attachments) {
-      if (att.textContent) {
-        const lines = att.textContent.split('\n').length;
-        const words = att.textContent.split(/\s+/).filter(Boolean).length;
-        attachmentNotes.push(
-          `- **${att.name}** (${lines} lines, ${words} words, ${(att.size / 1024).toFixed(1)} KB)\n  Preview: \`${att.textContent.slice(0, 180).replace(/\n/g, ' ')}${att.textContent.length > 180 ? '…' : ''}\``
+      if (att.kind === 'image' && att.imageAnalysis) {
+        const ia = att.imageAnalysis;
+        const swatches = ia.dominantColors
+          .slice(0, 4)
+          .map((c) => `${c.name} (\`${c.hex}\`, ${c.share}%)`)
+          .join(', ');
+        attachmentSections.push(
+          `- **${att.name}** — ${ia.orientation} ${ia.isSvg ? 'vector SVG' : 'image'}, **${ia.width}×${ia.height}px** (${ia.aspectRatio})\n` +
+            `  Tone: ${ia.brightnessLabel} (${Math.round(ia.brightness * 100)}% luminance), ${ia.detailDensity} detail, contrast ${Math.round(ia.contrast * 100)}%\n` +
+            `  Palette: ${swatches}` +
+            (ia.svgSummary
+              ? `\n  SVG elements: ${ia.svgSummary.shapes} shape(s), ${ia.svgSummary.paths} path(s), ${ia.svgSummary.gradients} gradient(s)` +
+                (ia.svgSummary.texts.length ? ` · Text: "${ia.svgSummary.texts.join('", "')}"` : '')
+              : '')
         );
+      } else if (att.textContent) {
+        const analysis = analyzeFileContent(att.name, att.textContent, att.mimeType);
+        const detailLines = analysis.details.length
+          ? `\n  ${analysis.details.join('\n  ')}`
+          : '';
+        attachmentSections.push(`- **${att.name}** — ${analysis.summary}${detailLines}`);
       } else {
-        attachmentNotes.push(
+        attachmentSections.push(
           `- **${att.name}** (${att.mimeType}, ${(att.size / 1024).toFixed(1)} KB) inspected locally.`
         );
       }
     }
   }
 
-  // 3. Handle file creation natively
-  if (/(create|generate|write|build|export)\s+(a\s+)?(file|csv|json|html|markdown|md|script|code)/i.test(lower)) {
-    const now = Date.now();
-    if (lower.includes('csv')) {
-      const rows = (brain?.knowledge || []).slice(0, 8).map((k) => `"${k.intent}","${k.prompt.replace(/"/g, '""').slice(0, 60)}"`);
-      const content = `intent,prompt\n${rows.length ? rows.join('\n') : '"ria","native model ready"'}`;
-      generatedFiles.push({ id: `file_${now}`, name: 'ria_knowledge.csv', mimeType: 'text/csv', content, createdAt: now });
-      thoughts.push('Generated downloadable CSV file natively.');
-    } else if (lower.includes('json')) {
-      const content = JSON.stringify({ model: brain ? `ria-core-v${brain.version}` : 'ria-core', prompt, stats: brain?.trainingStats || null }, null, 2);
-      generatedFiles.push({ id: `file_${now}`, name: 'ria_output.json', mimeType: 'application/json', content, createdAt: now });
-      thoughts.push('Generated downloadable JSON file natively.');
-    } else {
-      const safeHeading = prompt.replace(/[<>&]/g, '').slice(0, 80);
-      const content = `<!doctype html>\n<html lang="en">\n<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${safeHeading}</title></head>\n<body style="font-family:system-ui,sans-serif;max-width:760px;margin:48px auto;padding:0 24px;color:#0f172a;">\n<h1>${safeHeading}</h1>\n<p>Created natively by ria-core${brain ? ` v${brain.version}` : ''}.</p>\n</body>\n</html>`;
-      generatedFiles.push({ id: `file_${now}`, name: 'ria_page.html', mimeType: 'text/html', content, createdAt: now });
-      thoughts.push('Generated downloadable HTML file natively.');
-    }
+  // 3. Creative file generation
+  if (understanding.intentType === 'file_gen') {
+    const file = synthesizeCreativeFile(prompt, brain, { seed: options.seed });
+    generatedFiles.push({
+      id: `file_${Date.now()}`,
+      name: file.name,
+      mimeType: file.mimeType,
+      content: file.content,
+      createdAt: Date.now(),
+    });
+    thoughts.push(`Synthesized tailored file "${file.name}" (${file.mimeType}) from prompt intent and learned context.`);
   }
 
-  // 4. Trained picture lookup first, then procedural SVG visual synthesis
-  if (/(draw|create|generate|make|render|show)\s+(an?\s+)?(image|visual|svg|diagram|illustration|picture|art)/i.test(lower)) {
+  // 4. Trained picture lookup or creative SVG generation
+  if (understanding.intentType === 'visual_gen') {
     const matched = matchTrainedPicture(prompt, trainedPictures);
     if (matched) {
       visualSvg = matched;
-      thoughts.push(`Matched trained picture "${matched.title}" from offline/cloud picture training.`);
+      thoughts.push(`Matched trained picture "${matched.title}".`);
     } else {
-      visualSvg = synthesizeProceduralSvg(prompt);
-      thoughts.push('No trained picture matched; synthesized procedural SVG fallback inside ria-core.');
+      visualSvg = synthesizeProceduralSvg(prompt, { seed: options.seed, learnedWords: brain?.vocab });
+      thoughts.push('Composed new SVG visual creatively from prompt topics and color cues.');
     }
   }
 
-  // 4b. Multi-turn conversational memory & fact recall (e.g. "I am in the kitchen" -> "where am I?")
+  // 5. Multi-turn conversational fact recall
   const multiTurn =
     attachments.length === 0 && generatedFiles.length === 0 && !visualSvg
       ? resolveMultiTurnResponse(prompt, history)
@@ -716,6 +715,9 @@ export async function inferWithRiaBrain(
       thinkingSummary: thoughts.join('\n'),
       predictedIntent: 'conversation_memory',
       confidence: multiTurn.confidence,
+      isUnknown: false,
+      strategy: 'exact_match',
+      temperature,
       generatedFiles,
       tokens: {
         input: inputTokens,
@@ -723,99 +725,109 @@ export async function inferWithRiaBrain(
         thinking: thinkingTokens,
         total: inputTokens + outputTokens + thinkingTokens,
       },
-      latencyMs: Math.max(2, Math.round(performance.now() - start)),
+      latencyMs: Math.max(1, Math.round(performance.now() - start)),
     };
   }
 
-  // 5. Predict intent using ria's trained MLP weights with contextual follow-up expansion
+  // 6. Fast cached MLP intent classification + vector similarity retrieval
   const contextualPrompt = buildContextualQuery(prompt, history);
-  if (contextualPrompt !== prompt) {
-    thoughts.push(`Expanded short follow-up using recent conversation turns.`);
-  }
   const prediction = brain ? predictIntent(brain, contextualPrompt) : { intent: 'untrained', confidence: 0 };
-  thoughts.push(`MLP intent classification: "${prediction.intent}" (confidence ${(prediction.confidence * 100).toFixed(1)}%).`);
+  thoughts.push(`MLP intent: "${prediction.intent}" (${(prediction.confidence * 100).toFixed(1)}%).`);
 
-  // 6. Retrieve best matching knowledge from BOTH trained cloud brain & personal IndexedDB memory
   const qVec = hashVector(contextualPrompt);
   const qTerms = new Set(tokenize(contextualPrompt));
 
-  const scoreText = (docText: string): number => {
-    const dVec = hashVector(docText);
+  const scoreCached = (dVec: Float32Array, dTokenSet: Set<string>): number => {
     let dot = 0;
     for (let i = 0; i < INPUT_DIM; i++) dot += qVec[i] * dVec[i];
-    const dTokens = tokenize(docText);
     let hits = 0;
     qTerms.forEach((t) => {
-      if (dTokens.includes(t)) hits++;
+      if (dTokenSet.has(t)) hits++;
     });
     const lex = qTerms.size > 0 ? hits / qTerms.size : 0;
-    return Number((dot * 0.65 + lex * 0.35).toFixed(3));
+    return dot * 0.62 + lex * 0.38;
   };
 
-  const bestKnowledge = (brain?.knowledge || [])
-    .map((k) => {
-      const sim = scoreText(`${k.prompt} ${k.intent} ${k.response.slice(0, 200)}`);
-      const intentBoost = k.intent === prediction.intent ? 0.12 * prediction.confidence : 0;
-      return { item: k, score: Number((sim + intentBoost).toFixed(3)) };
-    })
-    .sort((a, b) => b.score - a.score);
+  let rankedKnowledge: Array<{ item: RiaBrainKnowledgeItem; score: number }> = [];
+  if (brain && brain.knowledge.length > 0) {
+    const idx = getBrainIndex(brain);
+    rankedKnowledge = brain.knowledge
+      .map((item, i) => {
+        const sim = scoreCached(idx.docVecs[i], idx.docTokenSets[i]);
+        const intentBoost = item.intent === prediction.intent ? 0.1 * prediction.confidence : 0;
+        return { item, score: Number((sim + intentBoost).toFixed(3)) };
+      })
+      .sort((a, b) => b.score - a.score);
+  }
 
   const bestMemory = personalMemories
-    .map((m) => ({ item: m, score: scoreText(`${m.title} ${m.content}`) }))
-    .sort((a, b) => b.score - a.score);
+    .map((m) => {
+      const txt = `${m.title} ${m.content}`;
+      return { item: m, score: scoreCached(hashVector(txt), new Set(tokenize(txt))) };
+    })
+    .sort((a, b) => b.score - a.score)[0];
 
   const parts: string[] = [];
+  let isUnknown = false;
+  let confidence = prediction.confidence;
+  let strategy: string = 'exact_match';
 
-  if (attachmentNotes.length > 0) {
-    parts.push(`### Attachment Inspection\n${attachmentNotes.join('\n')}`);
+  if (attachmentSections.length > 0) {
+    parts.push(`### File & Image Understanding\n${attachmentSections.join('\n')}`);
   }
   if (generatedFiles.length > 0) {
-    parts.push(`I generated **${generatedFiles.map((f) => f.name).join(', ')}** directly with my own engine. Use the download button below.`);
+    parts.push(`Created **${generatedFiles.map((f) => f.name).join(', ')}** tailored to your prompt. Use the download card below to save it.`);
   }
   if (visualSvg) {
-    parts.push(`Created vector visual **${visualSvg.title}** directly with ria-core. Download it as SVG or PNG below.`);
+    parts.push(`Created visual **${visualSvg.title}**. Download it as SVG, PNG, or copy the CSS snippet below.`);
   }
 
-  const topMem = bestMemory[0];
-  const topKnow = bestKnowledge[0];
-
-  if (!brain) {
-    if (topMem && topMem.score > 0.15) {
-      parts.push(`From your personal memory (**${topMem.item.title}**):\n\n${topMem.item.content}`);
-    } else if (parts.length === 0) {
-      parts.push(
-        `**ria's cloud brain has not been trained yet.**\n\n` +
-          `No external Gemini model is being used here. Open the **Brain & Training** tab (Admin only) to load a starter corpus or upload your own training data, run backpropagation training, and deploy \`ria-core\` to Firestore.`
-      );
+  const topKnow = rankedKnowledge[0];
+  if (generatedFiles.length === 0 && !visualSvg) {
+    if (bestMemory && bestMemory.score >= 0.3 && (!topKnow || bestMemory.score >= topKnow.score)) {
+      thoughts.push(`Matched personal memory "${bestMemory.item.title}" (${bestMemory.score.toFixed(2)}).`);
+      parts.push(`${bestMemory.item.content}\n\n*From your personal memory (${bestMemory.item.title}).*`);
+      confidence = Math.min(0.95, bestMemory.score + 0.15);
+    } else if (attachments.length === 0) {
+      const creative = synthesizeIntelligentResponse({
+        prompt,
+        understanding,
+        brain,
+        rankedKnowledge,
+        predictedIntent: prediction.intent,
+        intentConfidence: prediction.confidence,
+        thinkingLevel,
+        temperature,
+        seed: options.seed,
+      });
+      thoughts.push(...creative.reasoningSteps);
+      parts.push(creative.text);
+      confidence = creative.confidence;
+      isUnknown = creative.isUnknown;
+      strategy = creative.strategy;
+    } else {
+      confidence = 0.88;
+      strategy = 'exact_match';
     }
-  } else if (topMem && topMem.score >= 0.28 && (!topKnow || topMem.score >= topKnow.score)) {
-    thoughts.push(`Matched personal IndexedDB memory "${topMem.item.title}" (score ${topMem.score}).`);
-    parts.push(`${topMem.item.content}\n\n*Retrieved from your personal memory (${topMem.item.title}).*`);
-  } else if (topKnow && topKnow.score >= 0.24) {
-    thoughts.push(`Matched trained cloud brain sample "${topKnow.item.intent}" (score ${topKnow.score}).`);
-    parts.push(topKnow.item.response);
-  } else if (parts.length === 0) {
-    const continuation = generateFromNgrams(brain, prompt, 28);
-    thoughts.push('No high-confidence knowledge match; generated n-gram continuation.');
-    parts.push(
-      `I have not been trained directly on that question yet *(predicted intent: \`${prediction.intent}\`, ${(prediction.confidence * 100).toFixed(0)}% confidence)*.\n\n` +
-        (continuation ? `**N-gram draft:** ${continuation}…\n\n` : '') +
-        `Click **Suggest for training** below to send this prompt to the Admin **Learning Queue**, or add it inside **Brain & Training** to make me smarter.`
-    );
+  } else {
+    confidence = 0.9;
   }
 
   const text = parts.join('\n\n');
   const inputTokens = estimateTokenCount(prompt);
   const outputTokens = estimateTokenCount(text);
   const thinkingTokens = estimateTokenCount(thoughts.join(' '));
-  const latencyMs = Math.max(2, Math.round(performance.now() - start));
+  const latencyMs = Math.max(1, Math.round(performance.now() - start));
 
   return {
     text,
     model: brain ? `ria-core-v${brain.version}` : 'ria-core-untrained',
     thinkingSummary: thoughts.join('\n'),
     predictedIntent: prediction.intent,
-    confidence: prediction.confidence,
+    confidence,
+    isUnknown,
+    strategy,
+    temperature,
     generatedFiles,
     visualSvg,
     tokens: {
@@ -849,6 +861,46 @@ export function reassembleBrainFromShards(shards: Array<{ shardIndex: number; pa
   }
 }
 
+/**
+ * Estimates full JSON size vs Int8-quantized weight footprint so Admin can see
+ * when to move weights beyond Firestore's 1 MB document limit.
+ */
+export function estimateBrainStorageStats(brain: RiaBrainWeights | null): {
+  jsonBytes: number;
+  quantizedEstimateBytes: number;
+  firestoreDocLimitBytes: number;
+  pctOfSingleDoc: number;
+  recommendExternalStorage: boolean;
+} {
+  const limit = 1_048_576; // 1 MiB Firestore document cap
+  if (!brain) {
+    return {
+      jsonBytes: 0,
+      quantizedEstimateBytes: 0,
+      firestoreDocLimitBytes: limit,
+      pctOfSingleDoc: 0,
+      recommendExternalStorage: false,
+    };
+  }
+  const jsonBytes = new TextEncoder().encode(JSON.stringify(brain)).length;
+  // Approximate savings when W1/W2 float arrays are stored as Int8 binary
+  const floatChars = brain.W1.length * 7 + brain.W2.length * 7;
+  const int8Bytes = Math.ceil((brain.W1.length + brain.W2.length) * 1.34);
+  const quantizedEstimateBytes = Math.max(128, jsonBytes - floatChars + int8Bytes);
+  const pct = Math.round((jsonBytes / limit) * 100);
+  return {
+    jsonBytes,
+    quantizedEstimateBytes,
+    firestoreDocLimitBytes: limit,
+    pctOfSingleDoc: pct,
+    recommendExternalStorage: jsonBytes >= 650_000,
+  };
+}
+
+/**
+ * Fast incremental auto-learning: updates knowledge, vocabulary, and bigram/trigram
+ * transition counts in O(tokens) without running full backpropagation on every turn.
+ */
 export function absorbUsageIntoLocalBrain(
   brain: RiaBrainWeights | null,
   prompt: string,
@@ -860,6 +912,34 @@ export function absorbUsageIntoLocalBrain(
       [{ id: 'seed_0', kind: 'qa', intent: 'general', prompt, response, source: 'usage' }],
       { version: '0.1-local', epochs: 12 }
     );
+
+  // Skip memorizing uncertainty fallbacks so the brain never learns its own "I don't know"
+  if (/outside what i have been strongly trained on|still learning about/i.test(response)) {
+    return base;
+  }
+
+  const nextVocab = [...(base.vocab || [])];
+  const vocabSet = new Set(nextVocab);
+  const tokens = fastTokenize(`${prompt} ${response}`);
+  for (const t of tokens) {
+    if (t.length >= 2 && !vocabSet.has(t) && nextVocab.length < 2200) {
+      vocabSet.add(t);
+      nextVocab.push(t);
+    }
+  }
+
+  const nextNgrams: Record<string, Array<[string, number]>> = { ...(base.ngrams || {}) };
+  const rTokens = fastTokenize(response);
+  for (let i = 0; i < Math.min(80, rTokens.length - 1); i++) {
+    const k = rTokens[i];
+    const nxt = rTokens[i + 1];
+    const list = nextNgrams[k] ? [...nextNgrams[k]] : [];
+    const hit = list.find((p) => p[0] === nxt);
+    if (hit) hit[1] += 1;
+    else if (list.length < 5) list.push([nxt, 1]);
+    nextNgrams[k] = list;
+  }
+
   const nextKnowledge = [
     {
       id: `usage_${Date.now()}`,
@@ -869,13 +949,17 @@ export function absorbUsageIntoLocalBrain(
       response: response.slice(0, 3000),
       source: 'usage' as const,
     },
-    ...base.knowledge.slice(0, 249),
+    ...base.knowledge.slice(0, 349),
   ];
+
   return {
     ...base,
+    vocab: nextVocab,
+    ngrams: nextNgrams,
     knowledge: nextKnowledge,
     trainingStats: {
       ...base.trainingStats,
+      vocabSize: nextVocab.length,
       qaCount: nextKnowledge.length,
     },
   };

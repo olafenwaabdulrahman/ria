@@ -161,6 +161,8 @@
         "trainedBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "isPublic": { "type": "boolean" },
         "notes": { "type": "string", "maxLength": 1000 },
+        "weightsUrl": { "type": "string", "maxLength": 500 },
+        "storageBackend": { "type": "string", "enum": ["firestore-shards", "firebase-storage", "cloudflare-r2", "supabase", "github-release", "custom-url"] },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["version", "architecture", "epochs", "finalLoss", "lossHistory", "vocabSize", "parameterCount", "ngramCount", "qaCount", "shardCount", "trainedBy", "isPublic", "notes", "updatedAt"]
@@ -202,7 +204,7 @@
         "submittedBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "prompt": { "type": "string", "maxLength": 4000 },
         "response": { "type": "string", "maxLength": 12000 },
-        "feedback": { "type": "string", "enum": ["positive", "correction", "usage"] },
+        "feedback": { "type": "string", "enum": ["positive", "correction", "usage", "unknown"] },
         "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

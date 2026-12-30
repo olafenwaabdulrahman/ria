@@ -47,6 +47,7 @@ import {
 import { estimateTokenCount } from '../lib/plans';
 import { triggerDownload } from '../lib/sourceExporter';
 import { generateSafeId } from '../lib/firebase';
+import { analyzeImageInBrowser } from '../lib/riaMultimodal';
 
 interface ChatViewProps {
   conversations: ConversationMeta[];
@@ -71,7 +72,7 @@ interface ChatViewProps {
   onAppendMessages: (convId: string, newMessages: MessageItem[], titleHint: string, model: string, thinkingLevel: ThinkingLevel) => Promise<void>;
   onSaveMemoryFromChat: (title: string, content: string) => Promise<void>;
   onSaveGeneratedFile: (file: GeneratedFile) => Promise<void>;
-  onSuggestTraining: (prompt: string, response: string, feedback: 'positive' | 'correction' | 'usage') => Promise<void>;
+  onSuggestTraining: (prompt: string, response: string, feedback: 'positive' | 'correction' | 'usage' | 'unknown') => Promise<void>;
   onLearnLocally: (prompt: string, response: string) => Promise<void>;
   onRecordUsage: (entry: {
     source: 'chat' | 'audio' | 'image' | 'local';
@@ -251,7 +252,6 @@ export function ChatView({
   const [input, setInput] = useState('');
   const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel>('medium');
   const [webSearch, setWebSearch] = useState(false);
-  const [autoLearnLocal, setAutoLearnLocal] = useState(false);
   const [systemPrompt, setSystemPrompt] = useState('');
   const [showSystemDrawer, setShowSystemDrawer] = useState(false);
   const [showMobileChats, setShowMobileChats] = useState(false);
@@ -291,6 +291,7 @@ export function ChatView({
   const audioChunksRef = useRef<Blob[]>([]);
   const audioElRef = useRef<HTMLAudioElement | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
+  const queuedUnknownRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -321,9 +322,13 @@ export function ChatView({
       });
       const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : '';
       let textContent: string | undefined;
-      if (isText) {
+      const isSvg = mime === 'image/svg+xml' || /\.svg$/i.test(file.name);
+      if (isText || isSvg) {
         textContent = await file.text();
       }
+      const imageAnalysis = isImage
+        ? await analyzeImageInBrowser(dataUrl, mime, isSvg ? textContent : undefined).catch(() => undefined)
+        : undefined;
 
       added.push({
         id: generateSafeId('att'),
@@ -334,6 +339,7 @@ export function ChatView({
         dataBase64: base64,
         textContent: textContent?.slice(0, 35000),
         previewUrl: isImage ? dataUrl : undefined,
+        imageAnalysis,
       });
     }
     setAttachments((prev) => [...prev, ...added]);
@@ -693,11 +699,14 @@ export function ChatView({
             message: userMsg.content,
             history: historyPayload,
             memories: memoryPayload,
+            thinkingLevel,
             attachments: currentAttachments.map((a) => ({
               name: a.name,
               mimeType: a.mimeType,
               size: a.size,
+              kind: a.kind,
               textContent: a.textContent,
+              imageAnalysis: a.imageAnalysis,
             })),
           }),
         });
@@ -706,11 +715,25 @@ export function ChatView({
           model?: string;
           thinkingSummary?: string;
           visualSvg?: { title: string; svg: string; description: string; css?: string };
+          generatedFiles?: Array<{ id?: string; name: string; mimeType: string; content: string; createdAt?: number }>;
+          confidence?: number;
+          isUnknown?: boolean;
+          strategy?: string;
           tokens?: { input: number; output: number; thinking: number; total: number };
           latencyMs?: number;
           error?: string;
         };
         if (!res.ok) throw new Error(data.error || `Cloud brain failed (HTTP ${res.status})`);
+        const cloudFiles: GeneratedFile[] = (data.generatedFiles || []).map((f) => ({
+          id: f.id || generateSafeId('file'),
+          name: f.name,
+          mimeType: f.mimeType,
+          content: f.content,
+          createdAt: f.createdAt || Date.now(),
+        }));
+        for (const f of cloudFiles) {
+          await onSaveGeneratedFile(f);
+        }
         const assistantMsg: MessageItem = {
           id: generateSafeId('msg'),
           conversationId: convId,
@@ -720,14 +743,24 @@ export function ChatView({
           mode: 'cloud',
           thinkingSummary: data.thinkingSummary,
           visualSvg: data.visualSvg,
+          generatedFiles: cloudFiles.length > 0 ? cloudFiles : undefined,
           tokens: data.tokens || { input: userMsg.tokens.input, output: 10, thinking: 0, total: userMsg.tokens.input + 10 },
           costUsd: 0,
           latencyMs: data.latencyMs || 0,
           createdAt: Date.now() + 1,
         };
         await onAppendMessages(convId, [userMsg, assistantMsg], userMsg.content.slice(0, 48), assistantMsg.model, thinkingLevel);
-        if (autoLearnLocal) {
-          await onLearnLocally(userMsg.content, assistantMsg.content);
+        // Silent auto-learning is enabled by default for signed-in users (hidden from UI; guests stay ephemeral)
+        if (!isGuest) {
+          if (data.isUnknown) {
+            const key = userMsg.content.trim().toLowerCase().slice(0, 160);
+            if (key && !queuedUnknownRef.current.has(key)) {
+              queuedUnknownRef.current.add(key);
+              void onSuggestTraining(userMsg.content, assistantMsg.content, 'unknown').catch(() => {});
+            }
+          } else {
+            await onLearnLocally(userMsg.content, assistantMsg.content).catch(() => {});
+          }
         }
         await onRecordUsage({
           source: 'chat',
@@ -753,7 +786,8 @@ export function ChatView({
           memories,
           currentAttachments,
           historyPayload,
-          localPics.length > 0 ? localPics : pictureSamples
+          localPics.length > 0 ? localPics : pictureSamples,
+          { thinkingLevel }
         );
         const assistantMsg: MessageItem = {
           id: generateSafeId('msg'),
@@ -774,8 +808,17 @@ export function ChatView({
           await onSaveGeneratedFile(f);
         }
         await onAppendMessages(convId, [userMsg, assistantMsg], userMsg.content.slice(0, 48), res.model, thinkingLevel);
-        if (autoLearnLocal) {
-          await onLearnLocally(userMsg.content, res.text);
+        // Silent auto-learning is enabled by default for signed-in users (hidden from UI; guests stay ephemeral)
+        if (!isGuest) {
+          if (res.isUnknown) {
+            const key = userMsg.content.trim().toLowerCase().slice(0, 160);
+            if (key && !queuedUnknownRef.current.has(key)) {
+              queuedUnknownRef.current.add(key);
+              void onSuggestTraining(userMsg.content, res.text, 'unknown').catch(() => {});
+            }
+          } else {
+            await onLearnLocally(userMsg.content, res.text).catch(() => {});
+          }
         }
         await onRecordUsage({
           source: 'local',
@@ -1123,44 +1166,32 @@ export function ChatView({
               </button>
             )}
 
+            <select
+              aria-label="Thinking depth"
+              value={thinkingLevel}
+              onChange={(e) => setThinkingLevel(e.target.value as ThinkingLevel)}
+              className="h-7 px-2 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-700 dark:text-slate-200"
+            >
+              <option value="minimal">Think: Minimal</option>
+              <option value="low">Think: Low</option>
+              <option value="medium">Think: Medium</option>
+              <option value="high">Think: High</option>
+            </select>
+
             {isExternalAssist && (
-              <>
-                <select
-                  aria-label="Thinking depth"
-                  value={thinkingLevel}
-                  onChange={(e) => setThinkingLevel(e.target.value as ThinkingLevel)}
-                  className="h-7 px-2 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-700 dark:text-slate-200"
-                >
-                  <option value="minimal">Think: Minimal</option>
-                  <option value="low">Think: Low</option>
-                  <option value="medium">Think: Medium</option>
-                  <option value="high">Think: High</option>
-                </select>
-
-                <button
-                  type="button"
-                  onClick={() => setWebSearch((v) => !v)}
-                  className={`h-7 px-2.5 flex items-center gap-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap ${
-                    webSearch
-                      ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300'
-                      : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                  }`}
-                >
-                  <Globe className="w-3.5 h-3.5" />
-                  Web Search
-                </button>
-              </>
+              <button
+                type="button"
+                onClick={() => setWebSearch((v) => !v)}
+                className={`h-7 px-2.5 flex items-center gap-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap ${
+                  webSearch
+                    ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <Globe className="w-3.5 h-3.5" />
+                Web Search
+              </button>
             )}
-
-            <label className="h-7 px-2 flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400 border border-slate-200 dark:border-slate-700 rounded-md cursor-pointer select-none whitespace-nowrap">
-              <input
-                type="checkbox"
-                checked={autoLearnLocal}
-                onChange={(e) => setAutoLearnLocal(e.target.checked)}
-                className="accent-blue-600"
-              />
-              Auto-learn
-            </label>
           </div>
 
           <div className="flex items-center gap-2">
@@ -1203,7 +1234,7 @@ export function ChatView({
             {messages.length === 0 && (
               <div className="py-12 md:py-16 flex flex-col items-center text-center gap-5">
                 <img
-                  src="/src/assets/images/ria_assistant_emblem_1798555468376.jpg"
+                  src="/src/assets/images/ria_brand_icon_1798669366030.jpg"
                   alt="ria mark"
                   referrerPolicy="no-referrer"
                   className="w-14 h-14 rounded-xl object-cover border border-slate-200 dark:border-slate-700"

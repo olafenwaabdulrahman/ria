@@ -49,8 +49,8 @@ export function SignedOutScreen({ onOpenAuth, onContinueOffline }: SignedOutScre
           <div className="lg:col-span-6 flex flex-col justify-center gap-6">
             <div className="flex items-center gap-3">
               <img
-                src="/src/assets/images/ria_assistant_emblem_1798555468376.jpg"
-                alt="ria geometric emblem"
+                src="/src/assets/images/ria_brand_icon_1798669366030.jpg"
+                alt="ria brand icon"
                 referrerPolicy="no-referrer"
                 className="w-10 h-10 rounded-lg object-cover border border-slate-200 dark:border-slate-700"
               />
@@ -98,8 +98,8 @@ export function SignedOutScreen({ onOpenAuth, onContinueOffline }: SignedOutScre
 
           <div className="lg:col-span-6 rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-200 dark:bg-slate-900 min-h-[280px]">
             <img
-              src="/src/assets/images/ria_workspace_hero_1798555468117.jpg"
-              alt="Frosted glass and brushed aluminum layered architecture representing ria"
+              src="/src/assets/images/ria_hero_card_1798669365983.jpg"
+              alt="Frosted optical glass layers and dark brushed aluminum representing ria neural architecture"
               referrerPolicy="no-referrer"
               className="w-full h-full object-cover"
             />

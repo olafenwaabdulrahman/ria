@@ -9,22 +9,26 @@ import {
   YAxis,
 } from 'recharts';
 import {
+  BookOpen,
   Check,
   Copy,
   Cpu,
+  Database,
   Download,
+  FlaskConical,
   Image as ImageIcon,
   Loader2,
   Lock,
   Pencil,
   Plus,
-  Sparkles,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import {
   STARTER_TRAINING_CORPUS,
+  estimateBrainStorageStats,
+  inferWithRiaBrain,
   sanitizeSvg,
   svgToCssSnippet,
   type RiaBrainWeights,
@@ -86,12 +90,15 @@ interface BrainStudioViewProps {
     epochs: number;
     learningRate: number;
     notes: string;
+    storageBackend?: RiaBrainManifest['storageBackend'];
+    weightsUrl?: string;
     onProgress: (epoch: number, loss: number) => void;
   }) => Promise<RiaBrainWeights>;
   onReviewQueueItem: (
     item: LearningQueueItem,
     decision: 'approved' | 'rejected',
-    correctedResponse?: string
+    correctedResponse?: string,
+    intentOverride?: string
   ) => Promise<void>;
 }
 
@@ -151,6 +158,12 @@ function downloadSvgAsPng(title: string, svg: string) {
   img.src = url;
 }
 
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 export function BrainStudioView({
   isAdmin,
   isSignedIn,
@@ -169,7 +182,37 @@ export function BrainStudioView({
   onTrainAndDeploy,
   onReviewQueueItem,
 }: BrainStudioViewProps) {
-  const [subTab, setSubTab] = useState<'overview' | 'corpus' | 'pictures' | 'queue'>('overview');
+  const [subTab, setSubTab] = useState<'platform' | 'overview' | 'corpus' | 'pictures' | 'queue'>(
+    isAdmin ? 'platform' : 'overview'
+  );
+
+  // Direct Teaching Platform state
+  const [teachPrompt, setTeachPrompt] = useState('');
+  const [teachResponse, setTeachResponse] = useState('');
+  const [teachIntent, setTeachIntent] = useState('general');
+  const [teachKind, setTeachKind] = useState<RiaTrainingSample['kind']>('qa');
+  const [teaching, setTeaching] = useState(false);
+
+  // Test & Think-Variance Bench state
+  const [benchPrompt, setBenchPrompt] = useState('');
+  const [benchTemp, setBenchTemp] = useState(0.75);
+  const [benchRunning, setBenchRunning] = useState(false);
+  const [benchRuns, setBenchRuns] = useState<
+    Array<{
+      id: number;
+      text: string;
+      confidence: number;
+      isUnknown: boolean;
+      strategy: string;
+      latencyMs: number;
+    }>
+  >([]);
+
+  // Queue filter & drafts
+  const [queueFilter, setQueueFilter] = useState<'pending' | 'unknown' | 'correction' | 'all'>('pending');
+  const [queueDrafts, setQueueDrafts] = useState<Record<string, string>>({});
+  const [queueIntents, setQueueIntents] = useState<Record<string, string>>({});
+  const [reviewingId, setReviewingId] = useState<string | null>(null);
 
   // Corpus add form
   const [kind, setKind] = useState<RiaTrainingSample['kind']>('qa');
@@ -195,11 +238,7 @@ export function BrainStudioView({
   const [savingPic, setSavingPic] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  // Learning queue inline correction drafts
-  const [queueDrafts, setQueueDrafts] = useState<Record<string, string>>({});
-  const [reviewingId, setReviewingId] = useState<string | null>(null);
-
-  // Training controls
+  // Training & External Storage controls
   const [version, setVersion] = useState(() => {
     if (!manifest?.version) return '1.0.0';
     const parts = manifest.version.split('.').map(Number);
@@ -210,11 +249,17 @@ export function BrainStudioView({
   });
   const [epochs, setEpochs] = useState(45);
   const [learningRate, setLearningRate] = useState(0.22);
-  const [notes, setNotes] = useState('Trained on curated corpus and approved usage examples.');
+  const [notes, setNotes] = useState('Trained on curated corpus, taught gaps, and approved examples.');
+  const [storageBackend, setStorageBackend] = useState<NonNullable<RiaBrainManifest['storageBackend']>>(
+    manifest?.storageBackend || 'firestore-shards'
+  );
+  const [weightsUrl, setWeightsUrl] = useState(manifest?.weightsUrl || '');
   const [isTraining, setIsTraining] = useState(false);
   const [liveLoss, setLiveLoss] = useState<Array<{ epoch: number; loss: number }>>([]);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const storageStats = useMemo(() => estimateBrainStorageStats(brain), [brain]);
 
   const lossChartData = useMemo(() => {
     if (liveLoss.length > 0) return liveLoss;
@@ -222,7 +267,25 @@ export function BrainStudioView({
     return hist.map((loss, i) => ({ epoch: i + 1, loss }));
   }, [liveLoss, manifest, brain]);
 
-  const pendingQueueCount = learningQueue.filter((q) => q.status === 'pending').length;
+  const pendingQueue = useMemo(
+    () => learningQueue.filter((q) => q.status === 'pending'),
+    [learningQueue]
+  );
+  const pendingUnknownCount = useMemo(
+    () => pendingQueue.filter((q) => q.feedback === 'unknown').length,
+    [pendingQueue]
+  );
+  const pendingCorrectionCount = useMemo(
+    () => pendingQueue.filter((q) => q.feedback === 'correction').length,
+    [pendingQueue]
+  );
+
+  const filteredQueue = useMemo(() => {
+    if (queueFilter === 'pending') return pendingQueue;
+    if (queueFilter === 'unknown') return learningQueue.filter((q) => q.feedback === 'unknown');
+    if (queueFilter === 'correction') return learningQueue.filter((q) => q.feedback === 'correction');
+    return learningQueue;
+  }, [learningQueue, pendingQueue, queueFilter]);
 
   const copyCss = async (id: string, css: string) => {
     try {
@@ -231,6 +294,66 @@ export function BrainStudioView({
       setTimeout(() => setCopiedId(null), 1600);
     } catch {
       setErrorMsg('Clipboard access was denied by the browser.');
+    }
+  };
+
+  const handleTeachSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!teachPrompt.trim() || !teachResponse.trim()) return;
+    setTeaching(true);
+    setErrorMsg(null);
+    try {
+      await onAddTrainingSample({
+        kind: teachKind,
+        intent: teachIntent.trim().toLowerCase().replace(/[^a-z0-9_]/g, '_') || 'general',
+        prompt: teachPrompt.trim(),
+        response: teachResponse.trim(),
+        source: 'admin',
+      });
+      setTeachPrompt('');
+      setTeachResponse('');
+      setStatusMsg('Lesson saved to training memory. Run Train & Deploy when ready to update ria’s weights.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to save lesson.');
+    } finally {
+      setTeaching(false);
+    }
+  };
+
+  const runVarianceBench = async (count: number) => {
+    if (!benchPrompt.trim()) return;
+    setBenchRunning(true);
+    setErrorMsg(null);
+    try {
+      const results: typeof benchRuns = [];
+      for (let i = 0; i < count; i++) {
+        const res = await inferWithRiaBrain(
+          brain,
+          benchPrompt.trim(),
+          [],
+          [],
+          [],
+          pictureSamples,
+          {
+            thinkingLevel: benchTemp >= 0.85 ? 'high' : benchTemp >= 0.55 ? 'medium' : 'low',
+            temperature: benchTemp,
+            seed: Date.now() + i * 7919 + Math.floor(Math.random() * 1000),
+          }
+        );
+        results.push({
+          id: i + 1,
+          text: res.text,
+          confidence: res.confidence,
+          isUnknown: res.isUnknown,
+          strategy: res.strategy || 'exact_match',
+          latencyMs: res.latencyMs,
+        });
+      }
+      setBenchRuns(results);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Test run failed.');
+    } finally {
+      setBenchRunning(false);
     }
   };
 
@@ -334,7 +457,6 @@ export function BrainStudioView({
         if (!picTitle) setPicTitle(file.name.replace(/\.svg$/i, '').replace(/[_-]+/g, ' '));
         setStatusMsg(`Loaded SVG "${file.name}". Add title/tags and save to train.`);
       } else if (file.type.startsWith('image/')) {
-        // Safely downscale raster images so SVG wrapper stays well under Firestore's 1 MB doc limit
         const dataUrl = await new Promise<string>((resolve, reject) => {
           const reader = new FileReader();
           reader.onload = () => resolve(String(reader.result || ''));
@@ -365,7 +487,7 @@ export function BrainStudioView({
         }
         const wrappedSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}"><image href="${compressed}" width="${w}" height="${h}" preserveAspectRatio="xMidYMid meet"/></svg>`;
         if (wrappedSvg.length > 245_000) {
-          setErrorMsg('Compressed image still exceeds the 240 KB per-picture Firestore limit. Use a smaller image or SVG.');
+          setErrorMsg('Compressed image exceeds the 240 KB per-picture limit. Use a smaller image or SVG.');
           return;
         }
         setPicSvg(wrappedSvg);
@@ -413,10 +535,10 @@ export function BrainStudioView({
     try {
       if (editingPicId) {
         await onUpdatePictureSample(editingPicId, payload);
-        setStatusMsg(`Updated trained picture "${payload.title}" in Firestore.`);
+        setStatusMsg(`Updated trained picture "${payload.title}".`);
       } else {
         await onAddPictureSample(payload);
-        setStatusMsg(`Saved trained picture "${payload.title}" to the separate picture collection.`);
+        setStatusMsg(`Saved trained picture "${payload.title}" to riaPictureTraining.`);
       }
       resetPicForm();
     } catch (err) {
@@ -437,12 +559,14 @@ export function BrainStudioView({
         epochs,
         learningRate,
         notes: notes.trim() || 'Admin cloud training checkpoint.',
+        storageBackend,
+        weightsUrl: weightsUrl.trim() || undefined,
         onProgress: (epoch, loss) => {
           setLiveLoss((prev) => [...prev, { epoch, loss }]);
         },
       });
       setStatusMsg(
-        `Deployed ria-core v${deployed.version} to Firestore (${deployed.trainingStats.parameterCount.toLocaleString()} params, final loss ${deployed.trainingStats.finalLoss}).`
+        `Deployed ria-core v${deployed.version} (${deployed.trainingStats.parameterCount.toLocaleString()} params, final loss ${deployed.trainingStats.finalLoss}).`
       );
       const parts = deployed.version.split('.').map(Number);
       if (parts.length === 3 && parts.every((n) => !Number.isNaN(n))) {
@@ -457,19 +581,71 @@ export function BrainStudioView({
 
   const downloadWeights = () => {
     if (!brain) return;
-    const blob = new Blob([JSON.stringify(brain, null, 2)], { type: 'application/json' });
+    const blob = new Blob([JSON.stringify(brain)], { type: 'application/json' });
     triggerDownload(blob, `ria-core-v${brain.version}-weights.json`);
   };
+
+  // Non-admin read-only view (Training Platform & teaching controls are strictly Admin-only)
+  if (!isAdmin) {
+    return (
+      <div className="max-w-4xl mx-auto px-4 sm:px-6 py-10 space-y-6">
+        <div className="border-b border-slate-200 dark:border-slate-800 pb-5">
+          <h1 className="font-display text-2xl font-semibold text-slate-900 dark:text-white">
+            ria Model Overview
+          </h1>
+          <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
+            Live neural checkpoint details and multimodal capabilities.
+          </p>
+        </div>
+
+        <div className="px-4 py-3 text-xs text-slate-700 dark:text-slate-300 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-lg flex items-center gap-2">
+          <Lock className="w-4 h-4 text-slate-500 shrink-0" />
+          <span>
+            {isSignedIn
+              ? 'The Training Platform, unknown-prompt teaching queue, and model deployment tools are restricted to the verified Admin account.'
+              : 'Sign in with the verified Admin account to access the Training Platform and teaching controls.'}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-1">
+            <div className="text-xs text-slate-500">Active version</div>
+            <div className="font-display text-xl font-semibold text-slate-900 dark:text-white tabular-nums">
+              {manifest ? `v${manifest.version}` : brain ? `v${brain.version}` : 'Untrained'}
+            </div>
+          </div>
+          <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-1">
+            <div className="text-xs text-slate-500">Parameters</div>
+            <div className="font-display text-xl font-semibold text-slate-900 dark:text-white tabular-nums">
+              {(manifest?.parameterCount ?? brain?.trainingStats.parameterCount ?? 0).toLocaleString()}
+            </div>
+          </div>
+          <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-1">
+            <div className="text-xs text-slate-500">Vocabulary</div>
+            <div className="font-display text-xl font-semibold text-slate-900 dark:text-white tabular-nums">
+              {(manifest?.vocabSize ?? brain?.trainingStats.vocabSize ?? 0).toLocaleString()}
+            </div>
+          </div>
+          <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-1">
+            <div className="text-xs text-slate-500">Visual assets</div>
+            <div className="font-display text-xl font-semibold text-slate-900 dark:text-white tabular-nums">
+              {pictureSamples.length}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="max-w-6xl mx-auto px-4 sm:px-6 py-8 space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-5">
         <div>
           <h1 className="font-display text-2xl font-semibold text-slate-900 dark:text-white">
-            ria Brain &amp; Cloud Training
+            ria Training Platform
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
-            Train ria&apos;s own JavaScript neural network, manage separate picture/SVG training data, and review user feedback.
+            Teach ria how to handle unanswered prompts, test thinking variation, manage corpus resources, and scale weight storage.
           </p>
         </div>
 
@@ -486,10 +662,11 @@ export function BrainStudioView({
           )}
           <div className="inline-flex flex-wrap items-center p-1 rounded-lg bg-slate-200/70 dark:bg-slate-800 gap-1">
             {([
-              ['overview', 'Model & Train'],
+              ['platform', `Teach (${pendingUnknownCount + pendingCorrectionCount})`],
+              ['overview', 'Deploy & Storage'],
               ['corpus', `Corpus (${trainingSamples.length})`],
               ['pictures', `Pictures (${pictureSamples.length})`],
-              ['queue', `Learning Queue (${pendingQueueCount})`],
+              ['queue', `Queue (${pendingQueue.length})`],
             ] as const).map(([id, label]) => (
               <button
                 key={id}
@@ -507,21 +684,6 @@ export function BrainStudioView({
           </div>
         </div>
       </div>
-
-      {!isSignedIn && (
-        <div className="px-4 py-3 text-xs text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-lg">
-          Sign in to load the cloud-hosted ria-core weights and trained pictures from Firestore.
-        </div>
-      )}
-
-      {isSignedIn && !isAdmin && (
-        <div className="px-4 py-3 text-xs text-slate-700 dark:text-slate-300 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-lg flex items-center gap-2">
-          <Lock className="w-4 h-4 text-slate-500 shrink-0" />
-          <span>
-            Read-only access: only the verified Admin can edit the corpus, add picture training samples, approve learning queue corrections, or deploy new models.
-          </span>
-        </div>
-      )}
 
       {statusMsg && (
         <div className="px-4 py-3 text-xs text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-lg">
@@ -541,86 +703,338 @@ export function BrainStudioView({
           <div className="font-display text-xl font-semibold text-slate-900 dark:text-white tabular-nums">
             {manifest ? `v${manifest.version}` : brain ? `v${brain.version}` : 'Untrained'}
           </div>
-          <div className="text-[11px] text-slate-500">
-            {manifest ? `${manifest.shardCount} Firestore shard(s)` : 'Awaiting first deploy'}
+          <div className="text-[11px] text-slate-500 tabular-nums">
+            {formatBytes(storageStats.jsonBytes)} JSON · ~{formatBytes(storageStats.quantizedEstimateBytes)} Int8
           </div>
         </div>
         <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-1">
-          <div className="text-xs text-slate-500">Parameters</div>
+          <div className="text-xs text-slate-500">Learned vocabulary</div>
           <div className="font-display text-xl font-semibold text-slate-900 dark:text-white tabular-nums">
-            {(manifest?.parameterCount ?? brain?.trainingStats.parameterCount ?? 0).toLocaleString()}
+            {(manifest?.vocabSize ?? brain?.trainingStats.vocabSize ?? 0).toLocaleString()}
           </div>
           <div className="text-[11px] text-slate-500 tabular-nums">
-            Vocab: {(manifest?.vocabSize ?? brain?.trainingStats.vocabSize ?? 0).toLocaleString()} words
+            {(manifest?.parameterCount ?? brain?.trainingStats.parameterCount ?? 0).toLocaleString()} params
           </div>
         </div>
         <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-1">
-          <div className="text-xs text-slate-500">Final training loss</div>
+          <div className="text-xs text-slate-500">Unanswered prompts</div>
+          <div className="font-display text-xl font-semibold text-slate-900 dark:text-white tabular-nums">
+            {pendingUnknownCount}
+          </div>
+          <div className="text-[11px] text-slate-500 tabular-nums">
+            {pendingCorrectionCount} correction(s) pending
+          </div>
+        </div>
+        <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-1">
+          <div className="text-xs text-slate-500">Training loss</div>
           <div className="font-display text-xl font-semibold text-slate-900 dark:text-white tabular-nums">
             {manifest ? manifest.finalLoss.toFixed(4) : brain ? brain.trainingStats.finalLoss.toFixed(4) : '—'}
           </div>
           <div className="text-[11px] text-slate-500 tabular-nums">
-            {manifest ? `${manifest.epochs} epochs` : 'Cross-entropy'}
-          </div>
-        </div>
-        <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-1">
-          <div className="text-xs text-slate-500">Trained knowledge</div>
-          <div className="font-display text-xl font-semibold text-slate-900 dark:text-white tabular-nums">
-            {(manifest?.qaCount ?? brain?.trainingStats.qaCount ?? 0).toLocaleString()}
-          </div>
-          <div className="text-[11px] text-slate-500 tabular-nums">
-            {pictureSamples.length} picture(s) · {(manifest?.ngramCount ?? brain?.trainingStats.ngramCount ?? 0).toLocaleString()} n-grams
+            {trainingSamples.length} sample(s) · {pictureSamples.length} visual(s)
           </div>
         </div>
       </div>
 
-      {subTab === 'overview' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          <div className="lg:col-span-7 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3">
-            <div className="flex items-center justify-between">
-              <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
-                Training loss curve
-              </h2>
-              <span className="text-xs text-slate-500 font-mono">
-                64 → 24 ReLU → Softmax
+      {/* TAB 1: Interactive Admin Training Platform */}
+      {subTab === 'platform' && (
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            {/* Teach a new skill / reasoning pattern */}
+            <form
+              onSubmit={handleTeachSubmit}
+              className="lg:col-span-6 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4"
+            >
+              <div className="flex items-center gap-2">
+                <BookOpen className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                  Teach ria directly
+                </h2>
+              </div>
+              <p className="text-xs text-slate-500">
+                Give ria clear concepts, reasoning examples, and tone guidance. It learns the vocabulary, intent weights, and trigram patterns on your next training deploy.
+              </p>
+              <div className="grid grid-cols-2 gap-2.5">
+                <select
+                  value={teachKind}
+                  onChange={(e) => setTeachKind(e.target.value as RiaTrainingSample['kind'])}
+                  className="h-9 px-3 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                >
+                  <option value="qa">Concept / Q&amp;A</option>
+                  <option value="dialog">Conversation style</option>
+                  <option value="document">Knowledge lesson</option>
+                  <option value="code">Code pattern</option>
+                </select>
+                <input
+                  value={teachIntent}
+                  onChange={(e) => setTeachIntent(e.target.value)}
+                  placeholder="Topic / intent (e.g. science)"
+                  className="h-9 px-3 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <input
+                value={teachPrompt}
+                onChange={(e) => setTeachPrompt(e.target.value)}
+                required
+                placeholder="Question, prompt, or situation ria should understand..."
+                className="w-full h-10 px-3 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+              />
+              <textarea
+                value={teachResponse}
+                onChange={(e) => setTeachResponse(e.target.value)}
+                required
+                rows={4}
+                placeholder="Teach ria how to think about and answer this prompt..."
+                className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+              />
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-500">
+                  Saved privately until you re-train &amp; deploy.
+                </span>
+                <button
+                  type="submit"
+                  disabled={teaching}
+                  className="h-9 px-4 inline-flex items-center gap-1.5 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg disabled:opacity-50 whitespace-nowrap"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  {teaching ? 'Saving...' : 'Teach ria'}
+                </button>
+              </div>
+            </form>
+
+            {/* Think-Variance & Live Test Bench */}
+            <div className="lg:col-span-6 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <FlaskConical className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                  <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                    Thinking &amp; variance test bench
+                  </h2>
+                </div>
+                <span className="text-xs font-mono text-slate-500 tabular-nums">
+                  temp {benchTemp.toFixed(2)}
+                </span>
+              </div>
+              <p className="text-xs text-slate-500">
+                Test how ria understands a prompt and generates varied responses from its learned vocabulary before publishing.
+              </p>
+              <input
+                value={benchPrompt}
+                onChange={(e) => setBenchPrompt(e.target.value)}
+                placeholder="Try: brainstorm app ideas for students, or ask something new..."
+                className="w-full h-10 px-3 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+              />
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="flex-1 min-w-[160px] flex items-center gap-2">
+                  <span className="text-[11px] text-slate-500 whitespace-nowrap">Focused</span>
+                  <input
+                    type="range"
+                    min={0.15}
+                    max={1.2}
+                    step={0.05}
+                    value={benchTemp}
+                    onChange={(e) => setBenchTemp(Number(e.target.value))}
+                    className="flex-1 accent-blue-600"
+                  />
+                  <span className="text-[11px] text-slate-500 whitespace-nowrap">Creative</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={benchRunning || !benchPrompt.trim()}
+                  onClick={() => runVarianceBench(3)}
+                  className="h-9 px-3.5 text-xs font-medium bg-slate-900 dark:bg-white text-white dark:text-slate-900 rounded-lg disabled:opacity-50 whitespace-nowrap"
+                >
+                  {benchRunning ? 'Thinking...' : 'Run 3 varied tries'}
+                </button>
+              </div>
+              <div className="space-y-2.5 max-h-60 overflow-y-auto pr-1">
+                {benchRuns.length === 0 ? (
+                  <div className="text-xs text-slate-500 py-6 text-center border border-dashed border-slate-200 dark:border-slate-800 rounded-lg">
+                    Run a prompt above to compare multiple reasoning paths.
+                  </div>
+                ) : (
+                  benchRuns.map((run) => (
+                    <div
+                      key={run.id}
+                      className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1.5"
+                    >
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 tabular-nums">
+                        <span className="font-medium text-slate-700 dark:text-slate-200">Thought {run.id}</span>
+                        <span>·</span>
+                        <span>{(run.confidence * 100).toFixed(0)}% conf</span>
+                        <span>·</span>
+                        <span>{run.strategy.replace(/_/g, ' ')}</span>
+                        <span>·</span>
+                        <span>{run.latencyMs}ms</span>
+                        {run.isUnknown && (
+                          <>
+                            <span>·</span>
+                            <span className="text-amber-600 dark:text-amber-400 font-medium">flagged unknown</span>
+                          </>
+                        )}
+                      </div>
+                      <div className="text-xs text-slate-700 dark:text-slate-200 whitespace-pre-wrap leading-relaxed">
+                        {run.text}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Unanswered & Negative Feedback Teaching Inbox */}
+          <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                  Unanswered &amp; correction inbox
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Prompts ria could not answer confidently (and negative feedback) appear here automatically for Admin teaching.
+                </p>
+              </div>
+              <span className="text-xs text-slate-500 tabular-nums">
+                {pendingUnknownCount + pendingCorrectionCount} waiting
               </span>
             </div>
-            {lossChartData.length === 0 ? (
-              <div className="h-60 flex items-center justify-center text-sm text-slate-500 text-center px-4">
-                No training run recorded yet. Load the starter corpus or add your own examples, then click Train &amp; Deploy.
+
+            {pendingQueue.filter((q) => q.feedback === 'unknown' || q.feedback === 'correction').length === 0 ? (
+              <div className="p-8 text-center text-sm text-slate-500">
+                All clear — no unanswered prompts or corrections waiting right now.
               </div>
             ) : (
-              <div className="h-60 w-full">
-                <ResponsiveContainer width="100%" height="100%">
-                  <LineChart data={lossChartData}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.2)" />
-                    <XAxis dataKey="epoch" tick={{ fontSize: 11, fill: '#64748b' }} />
-                    <YAxis tick={{ fontSize: 11, fill: '#64748b' }} />
-                    <Tooltip
-                      contentStyle={{
-                        backgroundColor: '#0f172a',
-                        border: 'none',
-                        borderRadius: '8px',
-                        color: '#f8fafc',
-                        fontSize: '12px',
-                      }}
-                    />
-                    <Line type="monotone" dataKey="loss" stroke="#2563eb" strokeWidth={2} dot={false} />
-                  </LineChart>
-                </ResponsiveContainer>
+              <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                {pendingQueue
+                  .filter((q) => q.feedback === 'unknown' || q.feedback === 'correction')
+                  .map((item) => {
+                    const draft = queueDrafts[item.id] ?? (item.feedback === 'unknown' ? '' : item.response);
+                    const itemIntent = queueIntents[item.id] ?? (item.feedback === 'unknown' ? 'learned_gap' : 'correction');
+                    return (
+                      <div key={item.id} className="p-5 space-y-3">
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <span
+                            className={`font-medium ${
+                              item.feedback === 'unknown'
+                                ? 'text-amber-600 dark:text-amber-400'
+                                : 'text-rose-600 dark:text-rose-400'
+                            }`}
+                          >
+                            {item.feedback === 'unknown' ? 'Unanswered prompt' : 'Needs correction'}
+                          </span>
+                          <span className="text-slate-400">·</span>
+                          <span className="text-slate-500">Submitted privately to Admin</span>
+                        </div>
+                        <div className="text-sm font-medium text-slate-900 dark:text-white">{item.prompt}</div>
+                        <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
+                          <input
+                            value={itemIntent}
+                            onChange={(e) =>
+                              setQueueIntents((prev) => ({ ...prev, [item.id]: e.target.value }))
+                            }
+                            placeholder="Intent label"
+                            className="h-9 px-3 text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                          />
+                          <textarea
+                            rows={2}
+                            value={draft}
+                            onChange={(e) =>
+                              setQueueDrafts((prev) => ({ ...prev, [item.id]: e.target.value }))
+                            }
+                            placeholder="Write the answer ria should learn for future prompts like this..."
+                            className="sm:col-span-3 px-3 py-2 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                          />
+                        </div>
+                        <div className="flex items-center justify-end gap-2">
+                          <button
+                            type="button"
+                            disabled={reviewingId === item.id}
+                            onClick={async () => {
+                              setReviewingId(item.id);
+                              try {
+                                await onReviewQueueItem(item, 'rejected');
+                              } finally {
+                                setReviewingId(null);
+                              }
+                            }}
+                            className="h-8 px-3 text-xs border border-slate-200 dark:border-slate-700 rounded-md text-slate-600 dark:text-slate-300 hover:text-rose-500"
+                          >
+                            Dismiss
+                          </button>
+                          <button
+                            type="button"
+                            disabled={reviewingId === item.id || !draft.trim()}
+                            onClick={async () => {
+                              setReviewingId(item.id);
+                              try {
+                                await onReviewQueueItem(item, 'approved', draft.trim(), itemIntent.trim() || 'general');
+                                setStatusMsg('Taught ria and added lesson to corpus. Re-train & deploy when ready.');
+                              } finally {
+                                setReviewingId(null);
+                              }
+                            }}
+                            className="h-8 px-3.5 inline-flex items-center gap-1.5 text-xs font-medium bg-emerald-600 hover:bg-emerald-700 text-white rounded-md disabled:opacity-50"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            Teach &amp; add to corpus
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
               </div>
             )}
           </div>
+        </div>
+      )}
 
-          <div className="lg:col-span-5 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
-            <div className="flex items-center gap-2">
-              <Cpu className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-              <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
-                Train &amp; deploy checkpoint
-              </h2>
+      {/* TAB 2: Deploy & Weight Storage Scaling (>1 MB Firestore guide) */}
+      {subTab === 'overview' && (
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            <div className="lg:col-span-7 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                  Training loss curve
+                </h2>
+                <span className="text-xs text-slate-500 font-mono">
+                  MLP + Trigram/Bigram
+                </span>
+              </div>
+              {lossChartData.length === 0 ? (
+                <div className="h-60 flex items-center justify-center text-sm text-slate-500 text-center px-4">
+                  No training run recorded yet. Load the starter corpus or teach lessons first, then click Train &amp; Deploy.
+                </div>
+              ) : (
+                <div className="h-60 w-full">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <LineChart data={lossChartData}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.2)" />
+                      <XAxis dataKey="epoch" tick={{ fontSize: 11, fill: '#64748b' }} />
+                      <YAxis tick={{ fontSize: 11, fill: '#64748b' }} />
+                      <Tooltip
+                        contentStyle={{
+                          backgroundColor: '#0f172a',
+                          border: 'none',
+                          borderRadius: '8px',
+                          color: '#f8fafc',
+                          fontSize: '12px',
+                        }}
+                      />
+                      <Line type="monotone" dataKey="loss" stroke="#2563eb" strokeWidth={2} dot={false} />
+                    </LineChart>
+                  </ResponsiveContainer>
+                </div>
+              )}
             </div>
 
-            {isAdmin ? (
+            <div className="lg:col-span-5 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+              <div className="flex items-center gap-2">
+                <Cpu className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                  Train &amp; deploy checkpoint
+                </h2>
+              </div>
               <div className="space-y-3">
                 <div className="grid grid-cols-3 gap-2">
                   <div>
@@ -670,7 +1084,6 @@ export function BrainStudioView({
                     onClick={onLoadStarterCorpus}
                     className="w-full h-9 px-3 flex items-center justify-center gap-1.5 text-xs font-medium border border-slate-300 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
                   >
-                    <Sparkles className="w-3.5 h-3.5" />
                     Load starter corpus ({STARTER_TRAINING_CORPUS.length} samples)
                   </button>
                 )}
@@ -681,299 +1094,344 @@ export function BrainStudioView({
                   className="w-full h-10 px-4 flex items-center justify-center gap-2 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg disabled:opacity-60"
                 >
                   {isTraining && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                  {isTraining ? 'Training & deploying...' : `Train & deploy to Firestore (${trainingSamples.length || STARTER_TRAINING_CORPUS.length} samples)`}
+                  {isTraining ? 'Training & deploying...' : `Train & deploy (${trainingSamples.length || STARTER_TRAINING_CORPUS.length} samples)`}
                 </button>
-                <p className="text-[11px] text-slate-500 leading-relaxed">
-                  Compiles weights + vocabulary + n-grams into Firestore shards. Picture training data lives in its own separate collection and is bundled automatically when users download a model offline.
-                </p>
+              </div>
+            </div>
+          </div>
+
+          {/* Storage Scaling Beyond Firestore 1 MB Limit */}
+          <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Database className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                  Weight storage &amp; scaling past Firestore&apos;s 1 MB limit
+                </h2>
+              </div>
+              <span className="text-xs text-slate-500 tabular-nums">
+                Current: {formatBytes(storageStats.jsonBytes)} ({storageStats.pctOfSingleDoc}% of 1 MB doc)
+              </span>
+            </div>
+
+            <div className="h-2 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+              <div
+                className={`h-full transition-all ${
+                  storageStats.pctOfSingleDoc >= 80
+                    ? 'bg-rose-500'
+                    : storageStats.pctOfSingleDoc >= 55
+                      ? 'bg-amber-500'
+                      : 'bg-blue-600'
+                }`}
+                style={{ width: `${Math.min(100, Math.max(2, storageStats.pctOfSingleDoc))}%` }}
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs text-slate-500 mb-1">Active weight backend</label>
+                <select
+                  value={storageBackend}
+                  onChange={(e) => setStorageBackend(e.target.value as NonNullable<RiaBrainManifest['storageBackend']>)}
+                  className="w-full h-9 px-3 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                >
+                  <option value="firestore-shards">Firestore sharded docs (current default, up to ~7 MB)</option>
+                  <option value="cloudflare-r2">Cloudflare R2 (object storage, zero egress fees)</option>
+                  <option value="firebase-storage">Firebase Cloud Storage / GCS (multi-GB blobs)</option>
+                  <option value="supabase">Supabase Storage (Postgres + object buckets)</option>
+                  <option value="github-release">GitHub Releases / Hugging Face Hub (free CDN)</option>
+                  <option value="custom-url">Custom HTTPS weights URL</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs text-slate-500 mb-1">External weights URL (optional for &gt;1 MB)</label>
+                <input
+                  value={weightsUrl}
+                  onChange={(e) => setWeightsUrl(e.target.value)}
+                  placeholder="https://cdn.example.com/ria-core-v2.bin"
+                  className="w-full h-9 px-3 text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400">
+              <div className="space-y-1">
+                <div className="font-medium text-slate-900 dark:text-white">Cloudflare R2 / Firebase Storage</div>
+                <p>Store binary weights (`.bin` / Int8 `.json.gz`) as single blobs up to gigabytes while keeping only tiny metadata in Firestore.</p>
+              </div>
+              <div className="space-y-1">
+                <div className="font-medium text-slate-900 dark:text-white">GitHub Releases / Hugging Face</div>
+                <p>Free versioned hosting for open-source models with fast global CDN delivery — ideal for Netlify and offline browser downloads.</p>
+              </div>
+              <div className="space-y-1">
+                <div className="font-medium text-slate-900 dark:text-white">Browser IndexedDB / OPFS</div>
+                <p>Store downloaded models on the user&apos;s device (hundreds of MB to GBs allowed) so local inference stays instant and offline.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3: Corpus Resources */}
+      {subTab === 'corpus' && (
+        <div className="space-y-6">
+          <form
+            onSubmit={handleAddSample}
+            className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                Add corpus resource
+              </h2>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onLoadStarterCorpus}
+                  className="h-8 px-3 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+                >
+                  Load starter corpus
+                </button>
+                <label className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-lg cursor-pointer text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap">
+                  <Upload className="w-3.5 h-3.5" />
+                  Import JSONL
+                  <input type="file" accept=".jsonl,.txt" onChange={handleImportJsonl} className="hidden" />
+                </label>
+              </div>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <select
+                value={kind}
+                onChange={(e) => setKind(e.target.value as RiaTrainingSample['kind'])}
+                className="h-9 px-3 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+              >
+                <option value="qa">Q&amp;A Pair</option>
+                <option value="dialog">Dialog / Greeting</option>
+                <option value="document">Knowledge Document</option>
+                <option value="code">Code Example</option>
+              </select>
+              <input
+                value={intent}
+                onChange={(e) => setIntent(e.target.value)}
+                placeholder="Intent label (e.g. coding_js, support, greeting)"
+                className="h-9 px-3 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+              />
+            </div>
+            <input
+              value={prompt}
+              onChange={(e) => setPrompt(e.target.value)}
+              required
+              placeholder="Input prompt or trigger keywords..."
+              className="w-full h-10 px-3 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+            />
+            <textarea
+              value={response}
+              onChange={(e) => setResponse(e.target.value)}
+              required
+              rows={3}
+              placeholder="Target answer ria should learn and synthesize from..."
+              className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+            />
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={addingSample}
+                className="h-9 px-4 inline-flex items-center gap-1.5 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                {addingSample ? 'Saving...' : 'Add to corpus'}
+              </button>
+            </div>
+          </form>
+
+          <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
+            {trainingSamples.length === 0 ? (
+              <div className="p-8 text-center text-sm text-slate-500">
+                Your training corpus is empty. Add examples above or click Load starter corpus.
               </div>
             ) : (
-              <div className="space-y-3 text-sm text-slate-600 dark:text-slate-400">
-                <p>
-                  This workspace runs directly on the Admin-deployed <strong className="text-slate-900 dark:text-white">ria-core</strong> model stored in Firestore.
-                </p>
-                {manifest?.notes && (
-                  <p className="text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg p-3">
-                    {manifest.notes}
-                  </p>
-                )}
-                <p className="text-xs">
-                  Training, corpus edits, picture uploads, and feedback approvals are locked strictly to the Admin account via Firestore security rules.
-                </p>
-              </div>
+              trainingSamples.map((s) => {
+                const isEditing = editingSampleId === s.id;
+                return (
+                  <div key={s.id} className="p-4 space-y-3">
+                    {isEditing ? (
+                      <div className="space-y-2.5">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <select
+                            value={editKind}
+                            onChange={(e) => setEditKind(e.target.value as RiaTrainingSample['kind'])}
+                            className="h-8 px-2.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md"
+                          >
+                            <option value="qa">Q&amp;A Pair</option>
+                            <option value="dialog">Dialog / Greeting</option>
+                            <option value="document">Knowledge Document</option>
+                            <option value="code">Code Example</option>
+                          </select>
+                          <input
+                            value={editIntent}
+                            onChange={(e) => setEditIntent(e.target.value)}
+                            className="h-8 px-2.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md"
+                          />
+                        </div>
+                        <input
+                          value={editPrompt}
+                          onChange={(e) => setEditPrompt(e.target.value)}
+                          className="w-full h-9 px-3 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md"
+                        />
+                        <textarea
+                          rows={3}
+                          value={editResponse}
+                          onChange={(e) => setEditResponse(e.target.value)}
+                          className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md"
+                        />
+                        <div className="flex items-center justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setEditingSampleId(null)}
+                            className="h-8 px-3 text-xs border border-slate-200 dark:border-slate-700 rounded-md text-slate-600 dark:text-slate-300"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            disabled={savingEdit}
+                            onClick={() => saveEditSample(s.id)}
+                            className="h-8 px-3 inline-flex items-center gap-1 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-md disabled:opacity-50"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            {savingEdit ? 'Saving...' : 'Save changes'}
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex items-start justify-between gap-4">
+                        <div className="min-w-0 space-y-1">
+                          <div className="text-xs text-slate-500 font-mono">
+                            {s.intent} · {s.kind} · {s.source}
+                          </div>
+                          <div className="text-sm font-medium text-slate-900 dark:text-white">{s.prompt}</div>
+                          <div className="text-xs text-slate-600 dark:text-slate-300 whitespace-pre-wrap line-clamp-3">{s.response}</div>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => startEditSample(s)}
+                            className="p-1.5 text-slate-400 hover:text-blue-600 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800"
+                            title="Edit corpus entry (applied on next training)"
+                          >
+                            <Pencil className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDeleteTrainingSample(s.id)}
+                            className="p-1.5 text-slate-400 hover:text-rose-500 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800"
+                            title="Remove training example"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })
             )}
           </div>
         </div>
       )}
 
-      {subTab === 'corpus' && (
-        <div className="space-y-6">
-          {isAdmin ? (
-            <>
-              <form
-                onSubmit={handleAddSample}
-                className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
-                    Add training example
-                  </h2>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={onLoadStarterCorpus}
-                      className="h-8 px-3 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
-                    >
-                      Load starter corpus
-                    </button>
-                    <label className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-lg cursor-pointer text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap">
-                      <Upload className="w-3.5 h-3.5" />
-                      Import JSONL
-                      <input type="file" accept=".jsonl,.txt" onChange={handleImportJsonl} className="hidden" />
-                    </label>
-                  </div>
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <select
-                    value={kind}
-                    onChange={(e) => setKind(e.target.value as RiaTrainingSample['kind'])}
-                    className="h-9 px-3 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
-                  >
-                    <option value="qa">Q&amp;A Pair</option>
-                    <option value="dialog">Dialog / Greeting</option>
-                    <option value="document">Knowledge Document</option>
-                    <option value="code">Code Example</option>
-                  </select>
-                  <input
-                    value={intent}
-                    onChange={(e) => setIntent(e.target.value)}
-                    placeholder="Intent label (e.g. coding_js, support, greeting)"
-                    className="h-9 px-3 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
-                  />
-                </div>
-                <input
-                  value={prompt}
-                  onChange={(e) => setPrompt(e.target.value)}
-                  required
-                  placeholder="Input prompt or trigger keywords..."
-                  className="w-full h-10 px-3 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
-                />
-                <textarea
-                  value={response}
-                  onChange={(e) => setResponse(e.target.value)}
-                  required
-                  rows={3}
-                  placeholder="Target answer ria should learn and generate..."
-                  className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
-                />
-                <div className="flex justify-end">
-                  <button
-                    type="submit"
-                    disabled={addingSample}
-                    className="h-9 px-4 inline-flex items-center gap-1.5 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    {addingSample ? 'Saving...' : 'Add to corpus'}
-                  </button>
-                </div>
-              </form>
-
-              <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
-                {trainingSamples.length === 0 ? (
-                  <div className="p-8 text-center text-sm text-slate-500">
-                    Your training corpus is empty. Add examples above or click Load starter corpus.
-                  </div>
-                ) : (
-                  trainingSamples.map((s) => {
-                    const isEditing = editingSampleId === s.id;
-                    return (
-                      <div key={s.id} className="p-4 space-y-3">
-                        {isEditing ? (
-                          <div className="space-y-2.5">
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                              <select
-                                value={editKind}
-                                onChange={(e) => setEditKind(e.target.value as RiaTrainingSample['kind'])}
-                                className="h-8 px-2.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md"
-                              >
-                                <option value="qa">Q&amp;A Pair</option>
-                                <option value="dialog">Dialog / Greeting</option>
-                                <option value="document">Knowledge Document</option>
-                                <option value="code">Code Example</option>
-                              </select>
-                              <input
-                                value={editIntent}
-                                onChange={(e) => setEditIntent(e.target.value)}
-                                className="h-8 px-2.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md"
-                              />
-                            </div>
-                            <input
-                              value={editPrompt}
-                              onChange={(e) => setEditPrompt(e.target.value)}
-                              className="w-full h-9 px-3 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md"
-                            />
-                            <textarea
-                              rows={3}
-                              value={editResponse}
-                              onChange={(e) => setEditResponse(e.target.value)}
-                              className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md"
-                            />
-                            <div className="flex items-center justify-end gap-2">
-                              <button
-                                type="button"
-                                onClick={() => setEditingSampleId(null)}
-                                className="h-8 px-3 text-xs border border-slate-200 dark:border-slate-700 rounded-md text-slate-600 dark:text-slate-300"
-                              >
-                                Cancel
-                              </button>
-                              <button
-                                type="button"
-                                disabled={savingEdit}
-                                onClick={() => saveEditSample(s.id)}
-                                className="h-8 px-3 inline-flex items-center gap-1 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-md disabled:opacity-50"
-                              >
-                                <Check className="w-3.5 h-3.5" />
-                                {savingEdit ? 'Saving...' : 'Save changes'}
-                              </button>
-                            </div>
-                          </div>
-                        ) : (
-                          <div className="flex items-start justify-between gap-4">
-                            <div className="min-w-0 space-y-1">
-                              <div className="text-xs text-slate-500 font-mono">
-                                {s.intent} · {s.kind} · {s.source}
-                              </div>
-                              <div className="text-sm font-medium text-slate-900 dark:text-white">{s.prompt}</div>
-                              <div className="text-xs text-slate-600 dark:text-slate-300 whitespace-pre-wrap line-clamp-3">{s.response}</div>
-                            </div>
-                            <div className="flex items-center gap-1 shrink-0">
-                              <button
-                                type="button"
-                                onClick={() => startEditSample(s)}
-                                className="p-1.5 text-slate-400 hover:text-blue-600 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800"
-                                title="Edit corpus entry (applied on next training)"
-                              >
-                                <Pencil className="w-4 h-4" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => onDeleteTrainingSample(s.id)}
-                                className="p-1.5 text-slate-400 hover:text-rose-500 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800"
-                                title="Remove training example"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            </>
-          ) : (
-            <div className="p-10 text-center bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl text-sm text-slate-500">
-              The private training corpus is accessible only to the Admin account.
-            </div>
-          )}
-        </div>
-      )}
-
+      {/* TAB 4: Pictures & SVG Training */}
       {subTab === 'pictures' && (
         <div className="space-y-6">
-          {isAdmin && (
-            <form
-              onSubmit={handleSavePicture}
-              className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white flex items-center gap-2">
-                    <ImageIcon className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                    {editingPicId ? 'Edit trained picture' : 'Add picture or SVG training sample'}
-                  </h2>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Stored in a dedicated Firestore collection (<span className="font-mono">riaPictureTraining</span>) separate from model weights, auto-converted to CSS, and bundled into offline downloads.
-                  </p>
-                </div>
-                <label className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-lg cursor-pointer text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap">
-                  <Upload className="w-3.5 h-3.5" />
-                  Upload SVG / PNG / JPG
-                  <input
-                    type="file"
-                    accept=".svg,image/svg+xml,image/png,image/jpeg,image/webp"
-                    onChange={handleUploadPictureFile}
-                    className="hidden"
-                  />
-                </label>
+          <form
+            onSubmit={handleSavePicture}
+            className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+                  <ImageIcon className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                  {editingPicId ? 'Edit trained picture' : 'Add picture or SVG training sample'}
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Stored in <span className="font-mono">riaPictureTraining</span> separately from model weights, auto-converted to CSS, and bundled into offline downloads.
+                </p>
               </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-lg cursor-pointer text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap">
+                <Upload className="w-3.5 h-3.5" />
+                Upload SVG / PNG / JPG
                 <input
-                  value={picTitle}
-                  onChange={(e) => setPicTitle(e.target.value)}
-                  required
-                  placeholder="Title (e.g. Kitchen recipes banner)"
-                  className="h-9 px-3 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                  type="file"
+                  accept=".svg,image/svg+xml,image/png,image/jpeg,image/webp"
+                  onChange={handleUploadPictureFile}
+                  className="hidden"
                 />
-                <input
-                  value={picTags}
-                  onChange={(e) => setPicTags(e.target.value)}
-                  placeholder="Match keywords/tags (e.g. kitchen, recipes, food, cooking)"
-                  className="h-9 px-3 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
-                />
-              </div>
+              </label>
+            </div>
 
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <input
-                value={picDescription}
-                onChange={(e) => setPicDescription(e.target.value)}
-                placeholder="Short description shown under the generated visual..."
-                className="w-full h-9 px-3 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                value={picTitle}
+                onChange={(e) => setPicTitle(e.target.value)}
+                required
+                placeholder="Title (e.g. Kitchen recipes banner)"
+                className="h-9 px-3 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
               />
+              <input
+                value={picTags}
+                onChange={(e) => setPicTags(e.target.value)}
+                placeholder="Match keywords/tags (e.g. kitchen, recipes, food, cooking)"
+                className="h-9 px-3 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+              />
+            </div>
 
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                <div className="space-y-1.5">
-                  <label className="text-xs text-slate-500">SVG markup (auto-sanitized, max 245 KB)</label>
-                  <textarea
-                    rows={6}
-                    value={picSvg}
-                    onChange={(e) => setPicSvg(e.target.value)}
-                    placeholder={'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500">...</svg>'}
-                    className="w-full px-3 py-2 text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <label className="text-xs text-slate-500">Live preview</label>
-                  <SafeSvgThumbnail svg={picSvg} title={picTitle || 'Preview'} />
-                </div>
+            <input
+              value={picDescription}
+              onChange={(e) => setPicDescription(e.target.value)}
+              placeholder="Short description shown under the generated visual..."
+              className="w-full h-9 px-3 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+            />
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="space-y-1.5">
+                <label className="text-xs text-slate-500">SVG markup (auto-sanitized, max 245 KB)</label>
+                <textarea
+                  rows={6}
+                  value={picSvg}
+                  onChange={(e) => setPicSvg(e.target.value)}
+                  placeholder={'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500">...</svg>'}
+                  className="w-full px-3 py-2 text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                />
               </div>
+              <div className="space-y-1.5">
+                <label className="text-xs text-slate-500">Live preview</label>
+                <SafeSvgThumbnail svg={picSvg} title={picTitle || 'Preview'} />
+              </div>
+            </div>
 
-              <div className="flex flex-wrap items-center justify-end gap-2">
-                {editingPicId && (
-                  <button
-                    type="button"
-                    onClick={resetPicForm}
-                    className="h-9 px-3 text-xs border border-slate-200 dark:border-slate-700 rounded-lg text-slate-600 dark:text-slate-300"
-                  >
-                    Cancel edit
-                  </button>
-                )}
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              {editingPicId && (
                 <button
-                  type="submit"
-                  disabled={savingPic}
-                  className="h-9 px-4 inline-flex items-center gap-1.5 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg disabled:opacity-50"
+                  type="button"
+                  onClick={resetPicForm}
+                  className="h-9 px-3 text-xs border border-slate-200 dark:border-slate-700 rounded-lg text-slate-600 dark:text-slate-300"
                 >
-                  <Plus className="w-3.5 h-3.5" />
-                  {savingPic ? 'Saving...' : editingPicId ? 'Update picture' : 'Save to picture collection'}
+                  Cancel edit
                 </button>
-              </div>
-            </form>
-          )}
+              )}
+              <button
+                type="submit"
+                disabled={savingPic}
+                className="h-9 px-4 inline-flex items-center gap-1.5 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg disabled:opacity-50"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                {savingPic ? 'Saving...' : editingPicId ? 'Update picture' : 'Save to picture collection'}
+              </button>
+            </div>
+          </form>
 
           {pictureSamples.length === 0 ? (
             <div className="p-10 text-center bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl text-sm text-slate-500">
-              No trained pictures yet. {isAdmin ? 'Upload an SVG, PNG, or JPG above to teach ria custom visuals.' : 'The Admin has not published trained pictures yet.'}
+              No trained pictures yet. Upload an SVG, PNG, or JPG above to teach ria custom visuals.
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -1022,33 +1480,31 @@ export function BrainStudioView({
                           {copiedId === pic.id ? 'Copied' : 'CSS'}
                         </button>
                       </div>
-                      {isAdmin && (
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditingPicId(pic.id);
-                              setPicTitle(pic.title);
-                              setPicTags(pic.tags);
-                              setPicDescription(pic.description);
-                              setPicSvg(pic.svg);
-                              window.scrollTo({ top: 0, behavior: 'smooth' });
-                            }}
-                            className="p-1 text-slate-400 hover:text-blue-600"
-                            title="Edit picture"
-                          >
-                            <Pencil className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onDeletePictureSample(pic.id)}
-                            className="p-1 text-slate-400 hover:text-rose-500"
-                            title="Delete picture"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      )}
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingPicId(pic.id);
+                            setPicTitle(pic.title);
+                            setPicTags(pic.tags);
+                            setPicDescription(pic.description);
+                            setPicSvg(pic.svg);
+                            window.scrollTo({ top: 0, behavior: 'smooth' });
+                          }}
+                          className="p-1 text-slate-400 hover:text-blue-600"
+                          title="Edit picture"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDeletePictureSample(pic.id)}
+                          className="p-1 text-slate-400 hover:text-rose-500"
+                          title="Delete picture"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
                   </div>
                 );
@@ -1058,45 +1514,65 @@ export function BrainStudioView({
         </div>
       )}
 
+      {/* TAB 5: Full Learning Queue */}
       {subTab === 'queue' && (
-        <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
-          {learningQueue.length === 0 ? (
-            <div className="p-10 text-center text-sm text-slate-500">
-              No feedback submitted yet. Use Thumbs Up or Thumbs Down in Chat to queue examples or corrections for Admin review.
-            </div>
-          ) : (
-            learningQueue.map((item) => {
-              const draft = queueDrafts[item.id] ?? item.response;
-              const isCorrection = item.feedback === 'correction';
-              return (
-                <div key={item.id} className="p-4 space-y-3">
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="flex items-center gap-2 text-xs">
-                        <span
-                          className={`font-medium ${
-                            isCorrection
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {([
+              ['pending', `Pending (${pendingQueue.length})`],
+              ['unknown', `Unanswered (${learningQueue.filter((q) => q.feedback === 'unknown').length})`],
+              ['correction', `Corrections (${learningQueue.filter((q) => q.feedback === 'correction').length})`],
+              ['all', `All (${learningQueue.length})`],
+            ] as const).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setQueueFilter(id)}
+                className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                  queueFilter === id
+                    ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300'
+                    : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
+            {filteredQueue.length === 0 ? (
+              <div className="p-10 text-center text-sm text-slate-500">
+                No items match this filter yet.
+              </div>
+            ) : (
+              filteredQueue.map((item) => {
+                const draft = queueDrafts[item.id] ?? item.response;
+                const isCorrection = item.feedback === 'correction';
+                const isUnknown = item.feedback === 'unknown';
+                return (
+                  <div key={item.id} className="p-4 space-y-3">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span
+                        className={`font-medium ${
+                          isUnknown
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : isCorrection
                               ? 'text-rose-600 dark:text-rose-400'
                               : 'text-emerald-600 dark:text-emerald-400'
-                          }`}
-                        >
-                          {isCorrection ? 'Negative feedback / correction' : item.feedback}
-                        </span>
-                        <span className="text-slate-400">·</span>
-                        <span className="capitalize text-slate-500 font-medium">{item.status}</span>
-                      </div>
-                      <div className="text-xs text-slate-500">User prompt</div>
-                      <div className="text-sm font-medium text-slate-900 dark:text-white">{item.prompt}</div>
+                        }`}
+                      >
+                        {isUnknown
+                          ? 'Unanswered prompt'
+                          : isCorrection
+                            ? 'Negative feedback / correction'
+                            : item.feedback}
+                      </span>
+                      <span className="text-slate-400">·</span>
+                      <span className="capitalize text-slate-500 font-medium">{item.status}</span>
                     </div>
-                  </div>
+                    <div className="text-sm font-medium text-slate-900 dark:text-white">{item.prompt}</div>
 
-                  <div className="space-y-1">
-                    <div className="text-xs text-slate-500">
-                      {isAdmin && item.status === 'pending'
-                        ? 'Model response / corrected training target (edit before approving)'
-                        : 'Submitted response'}
-                    </div>
-                    {isAdmin && item.status === 'pending' ? (
+                    {item.status === 'pending' ? (
                       <textarea
                         rows={3}
                         value={draft}
@@ -1110,49 +1586,49 @@ export function BrainStudioView({
                         {item.response}
                       </div>
                     )}
-                  </div>
 
-                  {isAdmin && item.status === 'pending' && (
-                    <div className="flex flex-wrap items-center justify-end gap-2">
-                      <button
-                        type="button"
-                        disabled={reviewingId === item.id}
-                        onClick={async () => {
-                          setReviewingId(item.id);
-                          try {
-                            await onReviewQueueItem(item, 'approved', draft.trim() || item.response);
-                            setStatusMsg('Approved and added corrected response to Corpus for the next training run.');
-                          } finally {
-                            setReviewingId(null);
-                          }
-                        }}
-                        className="h-8 px-3 inline-flex items-center gap-1 text-xs font-medium bg-emerald-600 hover:bg-emerald-700 text-white rounded-md disabled:opacity-50 whitespace-nowrap"
-                      >
-                        <Check className="w-3.5 h-3.5" />
-                        Approve &amp; add to corpus
-                      </button>
-                      <button
-                        type="button"
-                        disabled={reviewingId === item.id}
-                        onClick={async () => {
-                          setReviewingId(item.id);
-                          try {
-                            await onReviewQueueItem(item, 'rejected');
-                          } finally {
-                            setReviewingId(null);
-                          }
-                        }}
-                        className="h-8 px-3 inline-flex items-center gap-1 text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:text-rose-500 rounded-md disabled:opacity-50 whitespace-nowrap"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                        Reject
-                      </button>
-                    </div>
-                  )}
-                </div>
-              );
-            })
-          )}
+                    {item.status === 'pending' && (
+                      <div className="flex flex-wrap items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          disabled={reviewingId === item.id}
+                          onClick={async () => {
+                            setReviewingId(item.id);
+                            try {
+                              await onReviewQueueItem(item, 'approved', draft.trim() || item.response);
+                              setStatusMsg('Approved and added to Corpus for the next training run.');
+                            } finally {
+                              setReviewingId(null);
+                            }
+                          }}
+                          className="h-8 px-3 inline-flex items-center gap-1 text-xs font-medium bg-emerald-600 hover:bg-emerald-700 text-white rounded-md disabled:opacity-50 whitespace-nowrap"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          Approve &amp; add to corpus
+                        </button>
+                        <button
+                          type="button"
+                          disabled={reviewingId === item.id}
+                          onClick={async () => {
+                            setReviewingId(item.id);
+                            try {
+                              await onReviewQueueItem(item, 'rejected');
+                            } finally {
+                              setReviewingId(null);
+                            }
+                          }}
+                          className="h-8 px-3 inline-flex items-center gap-1 text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:text-rose-500 rounded-md disabled:opacity-50 whitespace-nowrap"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                          Reject
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
         </div>
       )}
     </div>

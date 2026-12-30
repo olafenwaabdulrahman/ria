@@ -11,6 +11,14 @@ import {
   resolveMultiTurnResponse,
   type ChatTurn,
 } from './src/lib/riaContext.ts';
+import { analyzeFileContent, type ImageAnalysis } from './src/lib/riaMultimodal.ts';
+import {
+  synthesizeCreativeFile,
+  synthesizeCreativeSvg,
+  synthesizeIntelligentResponse,
+  thinkingToTemperature,
+  understandPrompt,
+} from './src/lib/riaThinking.ts';
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
@@ -704,6 +712,9 @@ app.delete('/api/keys/:keyHash', (req: Request, res: Response) => {
 // ---------- Server-Synced ria-core Brain Registry ----------
 interface ServerBrainSnapshot {
   version: string;
+  vocab?: string[];
+  ngrams?: Record<string, Array<[string, number]>>;
+  trigrams?: Record<string, Array<[string, number]>>;
   knowledge: Array<{ intent: string; prompt: string; response: string }>;
   updatedAt: number;
 }
@@ -764,14 +775,23 @@ function scoreLocalTokens(query: string, doc: string): number {
 }
 
 app.post('/api/brain/sync', (req: Request, res: Response) => {
-  const body = req.body as { version?: string; knowledge?: Array<{ intent?: string; prompt?: string; response?: string }> };
+  const body = req.body as {
+    version?: string;
+    vocab?: string[];
+    ngrams?: Record<string, Array<[string, number]>>;
+    trigrams?: Record<string, Array<[string, number]>>;
+    knowledge?: Array<{ intent?: string; prompt?: string; response?: string }>;
+  };
   if (!body || typeof body.version !== 'string' || !Array.isArray(body.knowledge)) {
     res.status(400).json({ error: 'Invalid brain sync payload.' });
     return;
   }
   serverBrain = {
     version: body.version.slice(0, 32),
-    knowledge: body.knowledge.slice(0, 250).map((k) => ({
+    vocab: Array.isArray(body.vocab) ? body.vocab.slice(0, 1800) : [],
+    ngrams: body.ngrams && typeof body.ngrams === 'object' ? body.ngrams : {},
+    trigrams: body.trigrams && typeof body.trigrams === 'object' ? body.trigrams : {},
+    knowledge: body.knowledge.slice(0, 350).map((k) => ({
       intent: String(k.intent || 'general').slice(0, 64),
       prompt: String(k.prompt || '').slice(0, 600),
       response: String(k.response || '').slice(0, 4000),
@@ -850,6 +870,8 @@ function serverSafeEvalArithmetic(expr: string): number | null {
 
 const BrainChatSchema = z.object({
   message: z.string().min(1).max(20000),
+  thinkingLevel: z.enum(['minimal', 'low', 'medium', 'high']).optional(),
+  temperature: z.number().min(0.05).max(1.5).optional(),
   history: z
     .array(
       z.object({
@@ -875,6 +897,7 @@ const BrainChatSchema = z.object({
         mimeType: z.string().max(120),
         size: z.number().max(20_000_000).optional(),
         textContent: z.string().max(40000).optional(),
+        imageAnalysis: z.any().optional(),
       })
     )
     .max(5)
@@ -889,11 +912,13 @@ app.post('/api/brain/chat', (req: Request, res: Response) => {
     return;
   }
   const startedAt = Date.now();
-  const { message, history = [], memories = [], attachments = [] } = parsed.data;
+  const { message, history = [], memories = [], attachments = [], thinkingLevel = 'medium' } = parsed.data;
+  const temperature = parsed.data.temperature ?? thinkingToTemperature(thinkingLevel);
   const chatHistory: ChatTurn[] = history.map((h) => ({ role: h.role, content: h.content }));
   const modelName = serverBrain ? `ria-core-v${serverBrain.version}` : 'ria-core-cloud';
+  const understanding = understandPrompt(message);
   const thoughts: string[] = [
-    `Cloud Brain: ${modelName} (0 bytes downloaded to browser) · History: ${chatHistory.length} turn(s)`,
+    `Cloud Brain: ${modelName} · Intent: ${understanding.intentType} · Temp: ${temperature.toFixed(2)} (${thinkingLevel})`,
   ];
 
   // 1. Safe arithmetic
@@ -908,6 +933,9 @@ app.post('/api/brain/chat', (req: Request, res: Response) => {
       text,
       model: modelName,
       thinkingSummary: thoughts.join('\n'),
+      confidence: 1,
+      isUnknown: false,
+      strategy: 'exact_match',
       generatedFiles: [],
       tokens: { input, output, thinking: 8, total: input + output + 8 },
       latencyMs: Math.max(1, Date.now() - startedAt),
@@ -915,41 +943,50 @@ app.post('/api/brain/chat', (req: Request, res: Response) => {
     return;
   }
 
-  // 2. Attachment inspection
+  // 2. Multimodal attachment understanding
   const parts: string[] = [];
+  const generatedFiles: Array<{ id: string; name: string; mimeType: string; content: string; createdAt: number }> = [];
   if (attachments.length > 0) {
-    thoughts.push(`Inspected ${attachments.length} attachment(s) on Cloud Brain.`);
-    const notes = attachments.map((a) =>
-      a.textContent
-        ? `- **${a.name}** (${a.textContent.split('\n').length} lines)\n  Preview: \`${a.textContent.slice(0, 160).replace(/\n/g, ' ')}\``
-        : `- **${a.name}** (${a.mimeType}, ${((a.size || 0) / 1024).toFixed(1)} KB)`
-    );
-    parts.push(`### Attachment Inspection\n${notes.join('\n')}`);
+    thoughts.push(`Analyzed ${attachments.length} attachment(s) on Cloud Brain.`);
+    const notes = attachments.map((a) => {
+      const ia = a.imageAnalysis as ImageAnalysis | undefined;
+      if (ia && ia.dominantColors) {
+        const swatches = ia.dominantColors
+          .slice(0, 4)
+          .map((c) => `${c.name} (\`${c.hex}\`, ${c.share}%)`)
+          .join(', ');
+        return (
+          `- **${a.name}** — ${ia.orientation} ${ia.isSvg ? 'vector SVG' : 'image'}, **${ia.width}×${ia.height}px** (${ia.aspectRatio})\n` +
+          `  Tone: ${ia.brightnessLabel} (${Math.round(ia.brightness * 100)}% luminance), ${ia.detailDensity} detail\n` +
+          `  Palette: ${swatches}`
+        );
+      }
+      if (a.textContent) {
+        const fa = analyzeFileContent(a.name, a.textContent, a.mimeType);
+        return `- **${a.name}** — ${fa.summary}${fa.details.length ? `\n  ${fa.details.join('\n  ')}` : ''}`;
+      }
+      return `- **${a.name}** (${a.mimeType}, ${((a.size || 0) / 1024).toFixed(1)} KB)`;
+    });
+    parts.push(`### File & Image Understanding\n${notes.join('\n')}`);
   }
 
-  // 3. Multi-turn conversation memory recall (e.g. "I am in the kitchen" -> "where am I?")
-  if (attachments.length === 0) {
-    const multiTurn = resolveMultiTurnResponse(message, chatHistory);
-    if (multiTurn) {
-      thoughts.push(multiTurn.reason);
-      const input = estimateTokens(message + chatHistory.slice(-6).map((h) => h.content).join(' '));
-      const output = estimateTokens(multiTurn.reply);
-      const thinking = estimateTokens(thoughts.join(' '));
-      res.json({
-        text: multiTurn.reply,
-        model: modelName,
-        thinkingSummary: thoughts.join('\n'),
-        generatedFiles: [],
-        tokens: { input, output, thinking, total: input + output + thinking },
-        latencyMs: Math.max(1, Date.now() - startedAt),
-      });
-      return;
-    }
+  // 3. Creative file generation
+  if (understanding.intentType === 'file_gen') {
+    const created = synthesizeCreativeFile(message, serverBrain);
+    generatedFiles.push({
+      id: `file_${Date.now()}`,
+      name: created.name,
+      mimeType: created.mimeType,
+      content: created.content,
+      createdAt: Date.now(),
+    });
+    parts.push(`Created **${created.name}** tailored to your prompt. Use the download button below.`);
+    thoughts.push(`Synthesized downloadable file "${created.name}".`);
   }
 
-  // 3b. Visual / picture lookup against trained pictures
+  // 4. Visual / picture lookup or creative SVG generation
   let visualSvg: { title: string; svg: string; description: string; css?: string } | undefined;
-  if (/(draw|create|generate|make|render|show)\s+(an?\s+)?(image|visual|svg|diagram|illustration|picture|art)/i.test(message)) {
+  if (understanding.intentType === 'visual_gen') {
     const matched = serverMatchPicture(message);
     if (matched) {
       visualSvg = {
@@ -960,43 +997,72 @@ app.post('/api/brain/chat', (req: Request, res: Response) => {
       };
       thoughts.push(`Matched trained picture "${matched.title}" from Cloud Brain picture collection.`);
       parts.push(`Here is the trained visual **${matched.title}**. Download it as SVG, PNG, or copy its CSS below.`);
+    } else {
+      const created = synthesizeCreativeSvg(message, { learnedWords: serverBrain?.vocab });
+      visualSvg = { title: created.title, svg: serverSanitizeSvg(created.svg), description: created.description };
+      thoughts.push('Composed new SVG visual creatively from prompt.');
+      parts.push(`Created visual **${created.title}**. Download it as SVG or PNG below.`);
     }
   }
 
-  // 4. Contextual retrieval across memories + synced cloud brain knowledge
-  const contextualQuery = buildContextualQuery(message, chatHistory);
-  if (contextualQuery !== message) {
-    thoughts.push('Expanded short follow-up using recent conversation turns.');
+  // 5. Multi-turn conversation memory recall
+  if (attachments.length === 0 && generatedFiles.length === 0 && !visualSvg) {
+    const multiTurn = resolveMultiTurnResponse(message, chatHistory);
+    if (multiTurn) {
+      thoughts.push(multiTurn.reason);
+      const input = estimateTokens(message + chatHistory.slice(-6).map((h) => h.content).join(' '));
+      const output = estimateTokens(multiTurn.reply);
+      const thinking = estimateTokens(thoughts.join(' '));
+      res.json({
+        text: multiTurn.reply,
+        model: modelName,
+        thinkingSummary: thoughts.join('\n'),
+        confidence: multiTurn.confidence,
+        isUnknown: false,
+        strategy: 'exact_match',
+        generatedFiles: [],
+        tokens: { input, output, thinking, total: input + output + thinking },
+        latencyMs: Math.max(1, Date.now() - startedAt),
+      });
+      return;
+    }
   }
 
-  const bestMem = memories
-    .map((m) => ({ m, score: scoreLocalTokens(contextualQuery, `${m.title} ${m.content}`) }))
-    .sort((a, b) => b.score - a.score)[0];
+  // 6. Contextual retrieval + creative learned generation
+  let confidence = 0.85;
+  let isUnknown = false;
+  let strategy = 'exact_match';
 
-  const bestKnow = serverBrain
-    ? serverBrain.knowledge
-        .map((k) => ({ k, score: scoreLocalTokens(contextualQuery, `${k.prompt} ${k.intent} ${k.response.slice(0, 200)}`) }))
-        .sort((a, b) => b.score - a.score)[0]
-    : undefined;
+  if (!visualSvg && generatedFiles.length === 0) {
+    const contextualQuery = buildContextualQuery(message, chatHistory);
+    const bestMem = memories
+      .map((m) => ({ m, score: scoreLocalTokens(contextualQuery, `${m.title} ${m.content}`) }))
+      .sort((a, b) => b.score - a.score)[0];
 
-  if (!visualSvg) {
-    if (bestMem && bestMem.score >= 0.28 && (!bestKnow || bestMem.score >= bestKnow.score)) {
+    const rankedKnow = serverBrain
+      ? serverBrain.knowledge
+          .map((k) => ({ item: k, score: scoreLocalTokens(contextualQuery, `${k.prompt} ${k.intent} ${k.response.slice(0, 220)}`) }))
+          .sort((a, b) => b.score - a.score)
+      : [];
+
+    if (bestMem && bestMem.score >= 0.3 && (!rankedKnow[0] || bestMem.score >= rankedKnow[0].score)) {
       thoughts.push(`Matched user memory "${bestMem.m.title}" (score ${bestMem.score.toFixed(2)}).`);
       parts.push(`${bestMem.m.content}\n\n*Retrieved from your memory (${bestMem.m.title}).*`);
-    } else if (bestKnow && bestKnow.score >= 0.16) {
-      thoughts.push(`Matched cloud brain "${bestKnow.k.intent}" (score ${bestKnow.score.toFixed(2)}).`);
-      parts.push(bestKnow.k.response);
-    } else if (parts.length === 0) {
-      if (!serverBrain || serverBrain.knowledge.length === 0) {
-        parts.push(
-          `I'm running on **ria Cloud Brain** (keeping your browser lightweight with zero model download). I can remember facts you share in this chat—try telling me *"I am in the kitchen"* and then ask *"where am I?"*.\n\n` +
-            `No trained checkpoint has been synced to the cloud server yet. Admin can deploy a checkpoint in **Brain & Training**, or download a model in **Source & Offline**.`
-        );
-      } else {
-        parts.push(
-          `I have not been trained directly on "${message.slice(0, 80)}" yet. Click **Thumbs Up / Down** below to send feedback to the Admin **Learning Queue**, or keep chatting—I track facts across turns inside each conversation.`
-        );
-      }
+      confidence = Math.min(0.95, bestMem.score + 0.15);
+    } else if (attachments.length === 0) {
+      const creative = synthesizeIntelligentResponse({
+        prompt: message,
+        understanding,
+        brain: serverBrain,
+        rankedKnowledge: rankedKnow,
+        thinkingLevel,
+        temperature,
+      });
+      thoughts.push(...creative.reasoningSteps);
+      parts.push(creative.text);
+      confidence = creative.confidence;
+      isUnknown = creative.isUnknown;
+      strategy = creative.strategy;
     }
   }
 
@@ -1008,7 +1074,10 @@ app.post('/api/brain/chat', (req: Request, res: Response) => {
     text,
     model: modelName,
     thinkingSummary: thoughts.join('\n'),
-    generatedFiles: [],
+    confidence,
+    isUnknown,
+    strategy,
+    generatedFiles,
     visualSvg,
     tokens: { input, output, thinking, total: input + output + thinking },
     latencyMs: Math.max(1, Date.now() - startedAt),
@@ -1080,6 +1149,7 @@ const V1ChatSchema = z
       .min(1)
       .max(60),
     stream: z.boolean().optional(),
+    temperature: z.number().min(0).max(2).optional(),
     thinking_level: z.enum(['minimal', 'low', 'medium', 'high']).optional(),
     web_search: z.boolean().optional(),
   })
@@ -1232,18 +1302,23 @@ app.post('/api/v1/chat/completions', async (req: Request, res: Response) => {
     let content = '';
     if (multiTurn) {
       content = multiTurn.reply;
-    } else if (!serverBrain || serverBrain.knowledge.length === 0) {
-      content = 'Hello from ria-core! Train and deploy a checkpoint in Brain & Training to unlock custom knowledge.';
     } else {
+      const understanding = understandPrompt(lastUser);
       const contextual = buildContextualQuery(lastUser, historyTurns);
-      const scored = serverBrain.knowledge
-        .map((k) => ({ k, score: scoreLocalTokens(contextual, `${k.prompt} ${k.intent} ${k.response.slice(0, 180)}`) }))
-        .sort((a, b) => b.score - a.score);
-      if (scored[0] && scored[0].score > 0.14) {
-        content = scored[0].k.response;
-      } else {
-        content = `ria-core v${serverBrain.version} has not been trained directly on "${lastUser.slice(0, 80)}". Train a matching example in Brain & Training to improve coverage.`;
-      }
+      const ranked = serverBrain
+        ? serverBrain.knowledge
+            .map((k) => ({ item: k, score: scoreLocalTokens(contextual, `${k.prompt} ${k.intent} ${k.response.slice(0, 220)}`) }))
+            .sort((a, b) => b.score - a.score)
+        : [];
+      const creative = synthesizeIntelligentResponse({
+        prompt: lastUser,
+        understanding,
+        brain: serverBrain,
+        rankedKnowledge: ranked,
+        thinkingLevel: parsed.data.thinking_level || 'medium',
+        temperature: parsed.data.temperature,
+      });
+      content = creative.text;
     }
     const outputTokens = estimateTokens(content);
     const latencyMs = Math.max(1, Date.now() - startedAt);

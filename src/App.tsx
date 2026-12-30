@@ -1344,6 +1344,8 @@ function WorkspaceApp() {
     epochs: number;
     learningRate: number;
     notes: string;
+    storageBackend?: RiaBrainManifest['storageBackend'];
+    weightsUrl?: string;
     onProgress: (epoch: number, loss: number) => void;
   }): Promise<RiaBrainWeights> => {
     if (!user || !isAdmin) throw new Error('Only the verified Admin can train and deploy ria-core.');
@@ -1359,7 +1361,6 @@ function WorkspaceApp() {
     const shards = serializeBrainToShards(deployed, 350_000);
 
     for (let i = 0; i < shards.length; i++) {
-      // Versioned shards so users can download ANY published version on demand
       await setDoc(doc(db, 'riaBrainShards', `v_${safeVer}_shard_${i}`), {
         version: deployed.version.slice(0, 32),
         shardIndex: i,
@@ -1369,7 +1370,6 @@ function WorkspaceApp() {
       });
     }
 
-    // Keep lossHistory strictly within the 4000-char Firestore rule bound
     let lossStr = JSON.stringify(deployed.trainingStats.lossHistory);
     if (lossStr.length > 3950) {
       const step = Math.ceil(deployed.trainingStats.lossHistory.length / 80);
@@ -1377,7 +1377,9 @@ function WorkspaceApp() {
     }
 
     const safeNotes = opts.notes.slice(0, 1000);
-    const manifestDoc = {
+    const cleanWeightsUrl = opts.weightsUrl?.trim().slice(0, 500);
+    const backend = opts.storageBackend || 'firestore-shards';
+    const manifestDoc: Record<string, unknown> = {
       version: deployed.version.slice(0, 32),
       architecture: deployed.architecture.slice(0, 80),
       epochs: deployed.trainingStats.epochs,
@@ -1391,10 +1393,13 @@ function WorkspaceApp() {
       trainedBy: user.uid,
       isPublic: true,
       notes: safeNotes,
+      storageBackend: backend,
       updatedAt: serverTimestamp(),
     };
+    if (cleanWeightsUrl) {
+      manifestDoc.weightsUrl = cleanWeightsUrl;
+    }
 
-    // Save both the active 'global' pointer and the versioned entry in riaBrain
     await Promise.all([
       setDoc(doc(db, 'riaBrain', 'global'), manifestDoc),
       setDoc(doc(db, 'riaBrain', `v_${safeVer}`), manifestDoc),
@@ -1414,6 +1419,8 @@ function WorkspaceApp() {
       trainedBy: user.uid,
       isPublic: true,
       notes: safeNotes,
+      storageBackend: backend,
+      weightsUrl: cleanWeightsUrl || undefined,
       updatedAt: Date.now(),
     };
 
@@ -1425,11 +1432,16 @@ function WorkspaceApp() {
     setAvailableModels((prev) => [localManifest, ...prev.filter((m) => m.version !== localManifest.version)]);
     setDownloadedModels((prev) => [meta, ...prev.filter((m) => m.version !== meta.version)]);
 
-    // Sync compact brain knowledge + pictures to Express so Cloud Brain + /api/v1/chat/completions serve the new version immediately
     fetch('/api/brain/sync', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ version: deployed.version, knowledge: deployed.knowledge }),
+      body: JSON.stringify({
+        version: deployed.version,
+        vocab: deployed.vocab,
+        ngrams: deployed.ngrams,
+        trigrams: deployed.trigrams,
+        knowledge: deployed.knowledge,
+      }),
     }).catch(() => {});
     syncPicturesToServer(pictureSamples);
 
@@ -1495,7 +1507,13 @@ function WorkspaceApp() {
     fetch('/api/brain/sync', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ version: assembled.version, knowledge: assembled.knowledge }),
+      body: JSON.stringify({
+        version: assembled.version,
+        vocab: assembled.vocab,
+        ngrams: assembled.ngrams,
+        trigrams: assembled.trigrams,
+        knowledge: assembled.knowledge,
+      }),
     }).catch(() => {});
     syncPicturesToServer(picsToBundle);
   };
@@ -1579,7 +1597,8 @@ function WorkspaceApp() {
   const handleReviewQueueItem = async (
     item: LearningQueueItem,
     decision: 'approved' | 'rejected',
-    correctedResponse?: string
+    correctedResponse?: string,
+    intentOverride?: string
   ) => {
     if (!user || !isAdmin) return;
     await updateDoc(doc(db, 'learningQueue', item.id), {
@@ -1590,9 +1609,16 @@ function WorkspaceApp() {
       prev.map((q) => (q.id === item.id ? { ...q, status: decision, updatedAt: Date.now() } : q))
     );
     if (decision === 'approved') {
+      const nextIntent =
+        intentOverride?.trim().toLowerCase().replace(/[^a-z0-9_]/g, '_') ||
+        (item.feedback === 'unknown'
+          ? 'learned_gap'
+          : item.feedback === 'correction'
+            ? 'correction'
+            : 'usage');
       await handleAddTrainingSample({
         kind: 'qa',
-        intent: item.feedback === 'correction' ? 'correction' : 'usage',
+        intent: nextIntent,
         prompt: item.prompt,
         response: (correctedResponse || item.response).trim(),
         source: 'usage',
@@ -1601,13 +1627,15 @@ function WorkspaceApp() {
   };
 
   const handleLearnLocally = async (promptText: string, responseText: string) => {
-    if (!promptText.trim() || !responseText.trim()) return;
+    // Keep guest sessions strictly ephemeral (zero writes to IndexedDB or Firestore)
+    if (!user || !promptText.trim() || !responseText.trim()) return;
     const targetVer = selectedModelKey.startsWith('local:')
       ? selectedModelKey.slice(6)
       : downloadedModels[0]?.version;
     const base = targetVer ? await handleLoadLocalModel(targetVer) : brain;
     const existingPics = targetVer ? await handleLoadLocalPictures(targetVer) : pictureSamples;
     const updated = absorbUsageIntoLocalBrain(base, promptText, responseText);
+    if (updated === base) return;
     const meta = await idbStore.saveModelVersion(updated, existingPics);
     loadedBrainsRef.current.set(updated.version, updated);
     setBrain(updated);
@@ -1675,7 +1703,7 @@ function WorkspaceApp() {
 
   const navItems: Array<{ id: AppView; label: string; icon: typeof MessageSquare }> = [
     { id: 'chat', label: 'Chat', icon: MessageSquare },
-    { id: 'brain', label: 'Brain & Training', icon: Brain },
+    { id: 'brain', label: isAdmin ? 'Training Platform' : 'Model', icon: Brain },
     { id: 'memory', label: 'Memory & Files', icon: BookOpen },
     { id: 'integrations', label: 'Integrations', icon: Plug },
     { id: 'developers', label: 'API & Sandbox', icon: Code2 },
@@ -1691,7 +1719,7 @@ function WorkspaceApp() {
       <aside className="hidden md:flex w-60 shrink-0 flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1623]">
         <div className="h-16 px-5 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2.5">
           <img
-            src="/src/assets/images/ria_assistant_emblem_1798555468376.jpg"
+            src="/src/assets/images/ria_brand_icon_1798669366030.jpg"
             alt="ria"
             referrerPolicy="no-referrer"
             className="w-7 h-7 rounded-md object-cover border border-slate-200 dark:border-slate-700"

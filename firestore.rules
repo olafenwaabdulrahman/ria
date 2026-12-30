@@ -188,7 +188,7 @@ service cloud.firestore {
 
     function isValidRiaBrainManifest(data) {
       return data.keys().hasAll(['version', 'architecture', 'epochs', 'finalLoss', 'lossHistory', 'vocabSize', 'parameterCount', 'ngramCount', 'qaCount', 'shardCount', 'trainedBy', 'isPublic', 'notes', 'updatedAt'])
-        && data.keys().hasOnly(['version', 'architecture', 'epochs', 'finalLoss', 'lossHistory', 'vocabSize', 'parameterCount', 'ngramCount', 'qaCount', 'shardCount', 'trainedBy', 'isPublic', 'notes', 'updatedAt'])
+        && data.keys().hasOnly(['version', 'architecture', 'epochs', 'finalLoss', 'lossHistory', 'vocabSize', 'parameterCount', 'ngramCount', 'qaCount', 'shardCount', 'trainedBy', 'isPublic', 'notes', 'weightsUrl', 'storageBackend', 'updatedAt'])
         && isBoundedString(data.version, 1, 32)
         && isBoundedString(data.architecture, 1, 80)
         && data.epochs is number && data.epochs >= 1 && data.epochs <= 500
@@ -203,6 +203,8 @@ service cloud.firestore {
         && data.trainedBy == request.auth.uid
         && data.isPublic is bool
         && isBoundedString(data.notes, 0, 1000)
+        && (!('weightsUrl' in data) || isBoundedString(data.weightsUrl, 0, 500))
+        && (!('storageBackend' in data) || data.storageBackend in ['firestore-shards', 'firebase-storage', 'cloudflare-r2', 'supabase', 'github-release', 'custom-url'])
         && data.updatedAt is timestamp;
     }
 
@@ -236,7 +238,7 @@ service cloud.firestore {
         && isValidId(data.submittedBy)
         && isBoundedString(data.prompt, 1, 4000)
         && isBoundedString(data.response, 1, 12000)
-        && data.feedback in ['positive', 'correction', 'usage']
+        && data.feedback in ['positive', 'correction', 'usage', 'unknown']
         && data.status in ['pending', 'approved', 'rejected']
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
