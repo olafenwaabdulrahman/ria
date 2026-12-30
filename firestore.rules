@@ -115,6 +115,20 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidApiKeyLookup(data) {
+      return data.keys().hasAll(['ownerId', 'keyPrefix', 'rpmLimit', 'tpmLimit', 'dailyTokenLimit', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'keyPrefix', 'rpmLimit', 'tpmLimit', 'dailyTokenLimit', 'status', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isBoundedString(data.keyPrefix, 4, 24)
+        && data.rpmLimit is number && data.rpmLimit >= 1 && data.rpmLimit <= 10000
+        && data.tpmLimit is number && data.tpmLimit >= 100 && data.tpmLimit <= 10000000
+        && data.dailyTokenLimit is number && data.dailyTokenLimit >= 1000 && data.dailyTokenLimit <= 500000000
+        && data.status in ['active', 'revoked']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidUsageLog(data) {
       return data.keys().hasAll(['ownerId', 'source', 'model', 'inputTokens', 'outputTokens', 'thinkingTokens', 'totalTokens', 'costUsd', 'latencyMs', 'status', 'createdAt'])
         && data.keys().hasOnly(['ownerId', 'source', 'keyPrefix', 'model', 'inputTokens', 'outputTokens', 'thinkingTokens', 'totalTokens', 'costUsd', 'latencyMs', 'status', 'createdAt'])
@@ -341,6 +355,29 @@ service cloud.firestore {
       allow delete: if isVerified() && isValidId(keyId) && existing().ownerId == request.auth.uid;
     }
 
+    // 4b. Non-listable SHA-256 capability lookup for serverless API key validation (zero PII, exact 64-char hash get only)
+    match /apiKeyLookup/{keyHash} {
+      allow get: if isValidId(keyHash) && keyHash.matches('^[a-f0-9]{64}$');
+      allow list: if false;
+      allow create: if isVerified()
+        && isValidId(keyHash)
+        && keyHash.matches('^[a-f0-9]{64}$')
+        && isValidApiKeyLookup(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(keyHash)
+        && keyHash.matches('^[a-f0-9]{64}$')
+        && isValidApiKeyLookup(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().keyPrefix == existing().keyPrefix
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['rpmLimit', 'tpmLimit', 'dailyTokenLimit', 'status', 'updatedAt']);
+      allow delete: if isVerified() && isValidId(keyHash) && existing().ownerId == request.auth.uid;
+    }
+
     // 5. Real-time usage metering logs (append-only)
     match /usageLogs/{logId} {
       allow get: if isValidId(logId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
@@ -389,10 +426,10 @@ service cloud.firestore {
       allow delete: if isVerified() && isValidId(releaseId) && (existing().ownerId == request.auth.uid || isAdmin());
     }
 
-    // 8. Global Cloud-Hosted ria Brain Manifest (Public read for signed-in users, ADMIN-ONLY write)
+    // 8. Global Cloud-Hosted ria Brain Manifest (Public read for guests & signed-in users, ADMIN-ONLY write)
     match /riaBrain/{brainId} {
-      allow get: if isValidId(brainId) && isSignedIn() && (existing().isPublic == true || isAdmin());
-      allow list: if isSignedIn() && existing().isPublic == true;
+      allow get: if isValidId(brainId) && (existing().isPublic == true || isAdmin());
+      allow list: if existing().isPublic == true;
       allow create, update: if isAdmin()
         && isValidId(brainId)
         && isValidRiaBrainManifest(incoming())
@@ -400,10 +437,10 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(brainId);
     }
 
-    // 9. Global Cloud-Hosted ria Brain Shards (Public read for signed-in users, ADMIN-ONLY write)
+    // 9. Global Cloud-Hosted ria Brain Shards (Public read for guests & signed-in users, ADMIN-ONLY write)
     match /riaBrainShards/{shardId} {
-      allow get: if isValidId(shardId) && isSignedIn() && (existing().isPublic == true || isAdmin());
-      allow list: if isSignedIn() && existing().isPublic == true;
+      allow get: if isValidId(shardId) && (existing().isPublic == true || isAdmin());
+      allow list: if existing().isPublic == true;
       allow create, update: if isAdmin()
         && isValidId(shardId)
         && isValidRiaBrainShard(incoming())
@@ -456,8 +493,8 @@ service cloud.firestore {
 
     // 12. Dedicated picture/SVG training collection (separate from model shards)
     match /riaPictureTraining/{picId} {
-      allow get: if isValidId(picId) && isSignedIn() && (existing().isPublic == true || isAdmin());
-      allow list: if isSignedIn() && existing().isPublic == true;
+      allow get: if isValidId(picId) && (existing().isPublic == true || isAdmin());
+      allow list: if existing().isPublic == true;
       allow create: if isAdmin()
         && isValidId(picId)
         && isValidPictureSample(incoming())

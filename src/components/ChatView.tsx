@@ -62,6 +62,8 @@ interface ChatViewProps {
   onLoadLocalModel: (version: string) => Promise<RiaBrainWeights | null>;
   onLoadLocalPictures: (version: string) => Promise<RiaPictureSample[]>;
   onGoToDownloads: () => void;
+  isGuest?: boolean;
+  onSignIn?: () => void;
   onModeChange: (m: RuntimeMode) => void;
   onSelectConversation: (id: string) => void;
   onNewConversation: () => void;
@@ -233,6 +235,8 @@ export function ChatView({
   onLoadLocalModel,
   onLoadLocalPictures,
   onGoToDownloads,
+  isGuest = false,
+  onSignIn,
   onModeChange,
   onSelectConversation,
   onNewConversation,
@@ -894,7 +898,9 @@ export function ChatView({
         <div className="flex-1 overflow-y-auto p-2 space-y-1">
           {conversations.length === 0 ? (
             <p className="px-2 py-4 text-xs text-slate-500 dark:text-slate-400">
-              Conversations are saved automatically in IndexedDB and synced when signed in.
+              {isGuest
+                ? 'Guest chats are temporary and disappear when you close this browser or app.'
+                : 'Conversations are saved automatically in IndexedDB and synced when signed in.'}
             </p>
           ) : (
             conversations.map((c) => (
@@ -1002,6 +1008,22 @@ export function ChatView({
 
       {/* Main Chat Pane */}
       <div className="flex-1 flex flex-col min-w-0 bg-[#F7F8FA] dark:bg-[#0B0F17]">
+        {isGuest && (
+          <div className="px-4 md:px-6 py-1.5 border-b border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 flex items-center justify-between gap-3 text-xs text-amber-800 dark:text-amber-300">
+            <span className="truncate">
+              Guest Cloud Brain session — chats are not saved and clear when closed.
+            </span>
+            {onSignIn && (
+              <button
+                type="button"
+                onClick={onSignIn}
+                className="font-medium underline underline-offset-2 shrink-0 hover:opacity-80"
+              >
+                Sign in to save
+              </button>
+            )}
+          </div>
+        )}
         {/* Toolbar */}
         <div className="px-4 md:px-6 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1623] flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 flex-wrap">

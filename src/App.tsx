@@ -125,6 +125,7 @@ function WorkspaceApp() {
 
   const loadedBrainsRef = useRef<Map<string, RiaBrainWeights>>(new Map());
   const loadedPicturesRef = useRef<Map<string, RiaPictureSample[]>>(new Map());
+  const guestMessagesRef = useRef<Map<string, MessageItem[]>>(new Map());
   const isAdmin = Boolean(user?.emailVerified && user.email === ADMIN_EMAIL);
 
   // Theme class sync
@@ -159,34 +160,110 @@ function WorkspaceApp() {
     };
   }, []);
 
-  // Lightweight boot: hydrate only conversations, memories, files, and tiny model metadata (NO brain weights loaded into RAM)
+  // Lightweight boot: hydrate only tiny offline model metadata (NO brain weights or guest chat history loaded)
   useEffect(() => {
-    Promise.all([
-      idbStore.listConversations(),
-      idbStore.listMemories(),
-      idbStore.listFiles(),
-      idbStore.listModelVersionsMeta(),
-    ])
-      .then(([c, m, f, metaList]) => {
-        setConversations(c);
-        setMemories(m);
-        setFiles(f);
-        setDownloadedModels(metaList);
-        if (c.length > 0 && !activeConversationId) {
-          setActiveConversationId(c[0].id);
-        }
-      })
+    idbStore
+      .listModelVersionsMeta()
+      .then(setDownloadedModels)
       .catch(() => {});
   }, []);
 
-  // Load messages when active conversation changes
+  // Load messages when active conversation changes (RAM-only map for guests, IndexedDB for signed-in users)
   useEffect(() => {
     if (!activeConversationId) {
       setMessages([]);
       return;
     }
+    if (!user) {
+      setMessages(guestMessagesRef.current.get(activeConversationId) || []);
+      return;
+    }
     idbStore.getMessagesByConversation(activeConversationId).then(setMessages).catch(() => {});
-  }, [activeConversationId]);
+  }, [activeConversationId, user]);
+
+  // Public Cloud Brain manifest + picture hydration (works for both guests and signed-in users)
+  const hydratePublicCloudBrain = async () => {
+    try {
+      const manifestsSnap = await getDocs(
+        query(collection(db, 'riaBrain'), where('isPublic', '==', true), limit(25))
+      );
+      const byVersion = new Map<string, RiaBrainManifest>();
+      let globalManifest: RiaBrainManifest | null = null;
+      for (const d of manifestsSnap.docs) {
+        const md = d.data();
+        let parsedLoss: number[] = [];
+        try {
+          const raw = JSON.parse(String(md.lossHistory || '[]'));
+          if (Array.isArray(raw)) parsedLoss = raw.map(Number).filter(Number.isFinite);
+        } catch {
+          parsedLoss = [];
+        }
+        const parsed: RiaBrainManifest = {
+          version: String(md.version || '1.0.0'),
+          architecture: String(md.architecture || 'ria-core'),
+          epochs: Number(md.epochs || 0),
+          finalLoss: Number(md.finalLoss || 0),
+          lossHistory: parsedLoss,
+          vocabSize: Number(md.vocabSize || 0),
+          parameterCount: Number(md.parameterCount || 0),
+          ngramCount: Number(md.ngramCount || 0),
+          qaCount: Number(md.qaCount || 0),
+          shardCount: Number(md.shardCount || 1),
+          trainedBy: String(md.trainedBy || ''),
+          isPublic: Boolean(md.isPublic),
+          notes: String(md.notes || ''),
+          updatedAt: toMillis(md.updatedAt),
+        };
+        if (d.id === 'global') {
+          globalManifest = parsed;
+        }
+        const prev = byVersion.get(parsed.version);
+        if (!prev || parsed.updatedAt >= prev.updatedAt) {
+          byVersion.set(parsed.version, parsed);
+        }
+      }
+      const sortedList = Array.from(byVersion.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+      setAvailableModels(sortedList);
+      if (globalManifest) {
+        setBrainManifest(globalManifest);
+      } else if (sortedList.length > 0) {
+        setBrainManifest(sortedList[0]);
+      }
+    } catch (err) {
+      console.warn('Cloud brain manifest hydration notice:', err);
+    }
+
+    try {
+      const picSnap = await getDocs(
+        query(collection(db, 'riaPictureTraining'), where('isPublic', '==', true), limit(50))
+      );
+      const pics: RiaPictureSample[] = picSnap.docs
+        .map((d) => {
+          const pd = d.data();
+          return {
+            id: d.id,
+            ownerId: String(pd.ownerId || ''),
+            title: String(pd.title || ''),
+            tags: String(pd.tags || ''),
+            svg: String(pd.svg || ''),
+            css: String(pd.css || ''),
+            description: String(pd.description || ''),
+            isPublic: Boolean(pd.isPublic),
+            createdAt: toMillis(pd.createdAt),
+            updatedAt: toMillis(pd.updatedAt),
+          };
+        })
+        .sort((a, b) => b.updatedAt - a.updatedAt);
+      setPictureSamples(pics);
+      fetch('/api/brain/pictures-sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pictures: pics }),
+      }).catch(() => {});
+    } catch (err) {
+      console.warn('Picture training hydration notice:', err);
+    }
+  };
 
   // Firebase auth observer & Firestore hydration
   useEffect(() => {
@@ -194,16 +271,40 @@ function WorkspaceApp() {
       setUser(signedUser);
       setAuthReady(true);
       if (!signedUser) {
+        guestMessagesRef.current.clear();
         setProfile(null);
+        setConversations([]);
+        setActiveConversationId(null);
+        setMessages([]);
+        setMemories([]);
+        setFiles([]);
         setApiKeys([]);
         setUsageLogs([]);
         setTransactions([]);
         setTrainingSamples([]);
         setLearningQueue([]);
+        // Still load public Cloud Brain manifest & pictures so guests can chat without signing in
+        hydratePublicCloudBrain().catch(() => {});
         return;
       }
 
       setOfflineGuest(false);
+
+      // Hydrate saved local IndexedDB data only for signed-in users
+      Promise.all([
+        idbStore.listConversations(),
+        idbStore.listMemories(),
+        idbStore.listFiles(),
+      ])
+        .then(([c, m, f]) => {
+          setConversations(c);
+          setMemories(m);
+          setFiles(f);
+          if (c.length > 0) {
+            setActiveConversationId((prev) => prev || c[0].id);
+          }
+        })
+        .catch(() => {});
 
       // Load or create user profile
       try {
@@ -296,10 +397,9 @@ function WorkspaceApp() {
         });
         setApiKeys(loadedKeys);
 
-        // Register active hashed keys with server rate-limit registry
-        loadedKeys
-          .filter((k) => k.status === 'active')
-          .forEach((k) => {
+        // Register active hashed keys with server registry & ensure Firestore /apiKeyLookup stays synced for Netlify/serverless
+        loadedKeys.forEach((k) => {
+          if (k.status === 'active') {
             fetch('/api/keys/register', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -313,7 +413,27 @@ function WorkspaceApp() {
                 status: k.status,
               }),
             }).catch(() => {});
-          });
+          }
+          if (/^[a-f0-9]{64}$/.test(k.keyHash) && signedUser.emailVerified) {
+            const lookupRef = doc(db, 'apiKeyLookup', k.keyHash);
+            getDoc(lookupRef)
+              .then((snap) => {
+                if (!snap.exists()) {
+                  return setDoc(lookupRef, {
+                    ownerId: k.ownerId,
+                    keyPrefix: k.keyPrefix,
+                    rpmLimit: k.rpmLimit,
+                    tpmLimit: k.tpmLimit,
+                    dailyTokenLimit: k.dailyTokenLimit,
+                    status: k.status,
+                    createdAt: serverTimestamp(),
+                    updatedAt: serverTimestamp(),
+                  });
+                }
+              })
+              .catch(() => {});
+          }
+        });
 
         setUsageLogs(
           usageSnap.docs.map((d) => {
@@ -381,88 +501,7 @@ function WorkspaceApp() {
         console.error('Firestore hydration notice:', err);
       }
 
-      // Lightweight cloud manifest discovery ONLY (NO heavy shards downloaded on startup)
-      try {
-        const manifestsSnap = await getDocs(
-          query(collection(db, 'riaBrain'), where('isPublic', '==', true), limit(25))
-        );
-        const byVersion = new Map<string, RiaBrainManifest>();
-        let globalManifest: RiaBrainManifest | null = null;
-        for (const d of manifestsSnap.docs) {
-          const md = d.data();
-          let parsedLoss: number[] = [];
-          try {
-            const raw = JSON.parse(String(md.lossHistory || '[]'));
-            if (Array.isArray(raw)) parsedLoss = raw.map(Number).filter(Number.isFinite);
-          } catch {
-            parsedLoss = [];
-          }
-          const parsed: RiaBrainManifest = {
-            version: String(md.version || '1.0.0'),
-            architecture: String(md.architecture || 'ria-core'),
-            epochs: Number(md.epochs || 0),
-            finalLoss: Number(md.finalLoss || 0),
-            lossHistory: parsedLoss,
-            vocabSize: Number(md.vocabSize || 0),
-            parameterCount: Number(md.parameterCount || 0),
-            ngramCount: Number(md.ngramCount || 0),
-            qaCount: Number(md.qaCount || 0),
-            shardCount: Number(md.shardCount || 1),
-            trainedBy: String(md.trainedBy || ''),
-            isPublic: Boolean(md.isPublic),
-            notes: String(md.notes || ''),
-            updatedAt: toMillis(md.updatedAt),
-          };
-          if (d.id === 'global') {
-            globalManifest = parsed;
-          }
-          const prev = byVersion.get(parsed.version);
-          if (!prev || parsed.updatedAt >= prev.updatedAt) {
-            byVersion.set(parsed.version, parsed);
-          }
-        }
-        const sortedList = Array.from(byVersion.values()).sort((a, b) => b.updatedAt - a.updatedAt);
-        setAvailableModels(sortedList);
-        if (globalManifest) {
-          setBrainManifest(globalManifest);
-        } else if (sortedList.length > 0) {
-          setBrainManifest(sortedList[0]);
-        }
-      } catch (err) {
-        console.warn('Cloud brain manifest hydration notice:', err);
-      }
-
-      // Hydrate dedicated picture/SVG training collection (separate from model shards)
-      try {
-        const picSnap = await getDocs(
-          query(collection(db, 'riaPictureTraining'), where('isPublic', '==', true), limit(50))
-        );
-        const pics: RiaPictureSample[] = picSnap.docs
-          .map((d) => {
-            const pd = d.data();
-            return {
-              id: d.id,
-              ownerId: String(pd.ownerId || ''),
-              title: String(pd.title || ''),
-              tags: String(pd.tags || ''),
-              svg: String(pd.svg || ''),
-              css: String(pd.css || ''),
-              description: String(pd.description || ''),
-              isPublic: Boolean(pd.isPublic),
-              createdAt: toMillis(pd.createdAt),
-              updatedAt: toMillis(pd.updatedAt),
-            };
-          })
-          .sort((a, b) => b.updatedAt - a.updatedAt);
-        setPictureSamples(pics);
-        fetch('/api/brain/pictures-sync', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ pictures: pics }),
-        }).catch(() => {});
-      } catch (err) {
-        console.warn('Picture training hydration notice:', err);
-      }
+      await hydratePublicCloudBrain();
 
       // Hydrate Admin-only corpus & usage learning queue
       const signedIsAdmin = Boolean(signedUser.emailVerified && signedUser.email === ADMIN_EMAIL);
@@ -574,13 +613,20 @@ function WorkspaceApp() {
       updatedAt: Date.now(),
     };
 
-    await idbStore.saveConversation(updatedMeta);
-    for (const m of newMsgs) {
-      await idbStore.saveMessage(m);
+    // Guest sessions stay strictly in memory (never saved to IndexedDB or Firestore)
+    if (user) {
+      await idbStore.saveConversation(updatedMeta);
+      for (const m of newMsgs) {
+        await idbStore.saveMessage(m);
+      }
+      setMessages((prev) => [...prev.filter((m) => m.conversationId === convId), ...newMsgs]);
+    } else {
+      const nextThread = [...(guestMessagesRef.current.get(convId) || []), ...newMsgs];
+      guestMessagesRef.current.set(convId, nextThread);
+      setMessages(nextThread);
     }
     setConversations((prev) => [updatedMeta, ...prev.filter((c) => c.id !== convId)]);
     setActiveConversationId(convId);
-    setMessages((prev) => [...prev.filter((m) => m.conversationId === convId), ...newMsgs]);
 
     // Sync compact conversation metadata to Firestore if signed in
     if (user) {
@@ -616,7 +662,11 @@ function WorkspaceApp() {
   };
 
   const handleDeleteConversation = async (id: string) => {
-    await idbStore.deleteConversation(id);
+    if (user) {
+      await idbStore.deleteConversation(id);
+    } else {
+      guestMessagesRef.current.delete(id);
+    }
     setConversations((prev) => prev.filter((c) => c.id !== id));
     if (activeConversationId === id) {
       setActiveConversationId(null);
@@ -645,7 +695,9 @@ function WorkspaceApp() {
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
-    await idbStore.saveMemory(entry);
+    if (user) {
+      await idbStore.saveMemory(entry);
+    }
     setMemories((prev) => [entry, ...prev]);
 
     if (user) {
@@ -667,7 +719,9 @@ function WorkspaceApp() {
   };
 
   const handleDeleteMemory = async (id: string) => {
-    await idbStore.deleteMemory(id);
+    if (user) {
+      await idbStore.deleteMemory(id);
+    }
     setMemories((prev) => prev.filter((m) => m.id !== id));
     if (user) {
       try {
@@ -679,12 +733,16 @@ function WorkspaceApp() {
   };
 
   const handleSaveGeneratedFile = async (file: GeneratedFile) => {
-    await idbStore.saveFile(file);
+    if (user) {
+      await idbStore.saveFile(file);
+    }
     setFiles((prev) => [file, ...prev]);
   };
 
   const handleDeleteFile = async (id: string) => {
-    await idbStore.deleteFile(id);
+    if (user) {
+      await idbStore.deleteFile(id);
+    }
     setFiles((prev) => prev.filter((f) => f.id !== id));
   };
 
@@ -767,20 +825,32 @@ function WorkspaceApp() {
     };
 
     try {
-      await setDoc(doc(db, 'apiKeys', id), {
-        ownerId: record.ownerId,
-        name: record.name,
-        keyPrefix: record.keyPrefix,
-        keyHash: record.keyHash,
-        rpmLimit: record.rpmLimit,
-        tpmLimit: record.tpmLimit,
-        dailyTokenLimit: record.dailyTokenLimit,
-        totalRequests: 0,
-        totalTokens: 0,
-        status: 'active',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      await Promise.all([
+        setDoc(doc(db, 'apiKeys', id), {
+          ownerId: record.ownerId,
+          name: record.name,
+          keyPrefix: record.keyPrefix,
+          keyHash: record.keyHash,
+          rpmLimit: record.rpmLimit,
+          tpmLimit: record.tpmLimit,
+          dailyTokenLimit: record.dailyTokenLimit,
+          totalRequests: 0,
+          totalTokens: 0,
+          status: 'active',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+        setDoc(doc(db, 'apiKeyLookup', record.keyHash), {
+          ownerId: record.ownerId,
+          keyPrefix: record.keyPrefix,
+          rpmLimit: record.rpmLimit,
+          tpmLimit: record.tpmLimit,
+          dailyTokenLimit: record.dailyTokenLimit,
+          status: 'active',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+      ]);
       await fetch('/api/keys/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -793,7 +863,7 @@ function WorkspaceApp() {
           dailyTokenLimit: record.dailyTokenLimit,
           status: 'active',
         }),
-      });
+      }).catch(() => {});
       setApiKeys((prev) => [record, ...prev]);
       return rawKey;
     } catch (err) {
@@ -807,12 +877,31 @@ function WorkspaceApp() {
   ) => {
     if (!user) return;
     try {
-      await updateDoc(doc(db, 'apiKeys', key.id), {
-        rpmLimit: limits.rpmLimit,
-        tpmLimit: limits.tpmLimit,
-        dailyTokenLimit: limits.dailyTokenLimit,
-        updatedAt: serverTimestamp(),
-      });
+      await Promise.all([
+        updateDoc(doc(db, 'apiKeys', key.id), {
+          rpmLimit: limits.rpmLimit,
+          tpmLimit: limits.tpmLimit,
+          dailyTokenLimit: limits.dailyTokenLimit,
+          updatedAt: serverTimestamp(),
+        }),
+        setDoc(doc(db, 'apiKeyLookup', key.keyHash), {
+          ownerId: key.ownerId,
+          keyPrefix: key.keyPrefix,
+          rpmLimit: limits.rpmLimit,
+          tpmLimit: limits.tpmLimit,
+          dailyTokenLimit: limits.dailyTokenLimit,
+          status: key.status,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }).catch(() =>
+          updateDoc(doc(db, 'apiKeyLookup', key.keyHash), {
+            rpmLimit: limits.rpmLimit,
+            tpmLimit: limits.tpmLimit,
+            dailyTokenLimit: limits.dailyTokenLimit,
+            updatedAt: serverTimestamp(),
+          })
+        ),
+      ]);
       await fetch('/api/keys/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -825,7 +914,7 @@ function WorkspaceApp() {
           dailyTokenLimit: limits.dailyTokenLimit,
           status: key.status,
         }),
-      });
+      }).catch(() => {});
       setApiKeys((prev) =>
         prev.map((k) => (k.id === key.id ? { ...k, ...limits, updatedAt: Date.now() } : k))
       );
@@ -837,11 +926,28 @@ function WorkspaceApp() {
   const handleRevokeKey = async (key: ApiKeyItem) => {
     if (!user) return;
     try {
-      await updateDoc(doc(db, 'apiKeys', key.id), {
-        status: 'revoked',
-        updatedAt: serverTimestamp(),
-      });
-      await fetch(`/api/keys/${key.keyHash}`, { method: 'DELETE' });
+      await Promise.all([
+        updateDoc(doc(db, 'apiKeys', key.id), {
+          status: 'revoked',
+          updatedAt: serverTimestamp(),
+        }),
+        updateDoc(doc(db, 'apiKeyLookup', key.keyHash), {
+          status: 'revoked',
+          updatedAt: serverTimestamp(),
+        }).catch(() =>
+          setDoc(doc(db, 'apiKeyLookup', key.keyHash), {
+            ownerId: key.ownerId,
+            keyPrefix: key.keyPrefix,
+            rpmLimit: key.rpmLimit,
+            tpmLimit: key.tpmLimit,
+            dailyTokenLimit: key.dailyTokenLimit,
+            status: 'revoked',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          })
+        ),
+      ]);
+      await fetch(`/api/keys/${key.keyHash}`, { method: 'DELETE' }).catch(() => {});
       setApiKeys((prev) => prev.map((k) => (k.id === key.id ? { ...k, status: 'revoked' } : k)));
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `apiKeys/${key.id}`);
@@ -1431,7 +1537,11 @@ function WorkspaceApp() {
         onGoogleSignIn={handleGoogleLogin}
         onContinueOffline={() => {
           setOfflineGuest(true);
-          setMode('local');
+          setMode('cloud');
+          setSelectedModelKey('cloud:ria-core');
+          setConversations([]);
+          setActiveConversationId(null);
+          setMessages([]);
         }}
         isSigningIn={isSigningIn}
         authNotice={authNotice}
@@ -1489,7 +1599,7 @@ function WorkspaceApp() {
 
         <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
           <div className="px-2 py-1 text-xs text-slate-500 dark:text-slate-400 truncate">
-            {user ? user.email : 'Offline guest session'}
+            {user ? user.email : 'Guest (not saved)'}
           </div>
           {user ? (
             <button
@@ -1598,6 +1708,8 @@ function WorkspaceApp() {
               onLoadLocalModel={handleLoadLocalModel}
               onLoadLocalPictures={handleLoadLocalPictures}
               onGoToDownloads={() => setActiveView('source')}
+              isGuest={!user}
+              onSignIn={handleGoogleLogin}
               onModeChange={setMode}
               onSelectConversation={setActiveConversationId}
               onNewConversation={() => {

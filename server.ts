@@ -117,6 +117,78 @@ function sha256Hex(raw: string): string {
   return crypto.createHash('sha256').update(raw).digest('hex');
 }
 
+function getEnvKeyHashes(): string[] {
+  const raw = process.env.RIA_API_KEYS || '';
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((entry) => (/^[a-f0-9]{64}$/i.test(entry) ? entry.toLowerCase() : sha256Hex(entry)));
+}
+
+function matchesHashTimingSafe(candidateHex: string, targetHex: string): boolean {
+  const a = Buffer.from(candidateHex, 'hex');
+  const b = Buffer.from(targetHex, 'hex');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function getFirebaseRestConfig(): { projectId: string; databaseId: string } {
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as {
+        projectId?: string;
+        firestoreDatabaseId?: string;
+      };
+      if (cfg.projectId && cfg.firestoreDatabaseId) {
+        return { projectId: cfg.projectId, databaseId: cfg.firestoreDatabaseId };
+      }
+    }
+  } catch {
+    // Fallback below
+  }
+  return {
+    projectId: process.env.FIREBASE_PROJECT_ID || 'gen-lang-client-0543446963',
+    databaseId: process.env.FIREBASE_DATABASE_ID || 'ai-studio-78d70e61-5b49-4c50-9997-f8fd5dbf4409',
+  };
+}
+
+async function verifyApiKeyInFirestore(keyHash: string): Promise<RegisteredKey | null> {
+  if (!/^[a-f0-9]{64}$/.test(keyHash)) return null;
+  try {
+    const { projectId, databaseId } = getFirebaseRestConfig();
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/apiKeyLookup/${keyHash}`;
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      fields?: Record<string, { stringValue?: string; integerValue?: string; doubleValue?: number }>;
+    };
+    const f = data.fields;
+    if (!f) return null;
+    const num = (k: string, fallback: number) => {
+      const v = f[k];
+      if (!v) return fallback;
+      if (typeof v.doubleValue === 'number') return v.doubleValue;
+      if (v.integerValue !== undefined) return Number(v.integerValue) || fallback;
+      return fallback;
+    };
+    return {
+      keyHash,
+      keyPrefix: f.keyPrefix?.stringValue || 'ria_live_',
+      ownerId: f.ownerId?.stringValue || 'user',
+      rpmLimit: Math.max(1, num('rpmLimit', 60)),
+      tpmLimit: Math.max(100, num('tpmLimit', 120000)),
+      dailyTokenLimit: Math.max(1000, num('dailyTokenLimit', 1000000)),
+      status: f.status?.stringValue === 'revoked' ? 'revoked' : 'active',
+      requestTimestamps: [],
+      tokenBuckets: [],
+    };
+  } catch {
+    return null;
+  }
+}
+
 function checkAndConsumeRateLimit(entry: RegisteredKey, estimatedPromptTokens: number): { allowed: boolean; reason?: string; remainingRpm: number } {
   const now = Date.now();
   const oneMinAgo = now - 60_000;
@@ -1034,10 +1106,37 @@ app.post('/api/v1/chat/completions', async (req: Request, res: Response) => {
   }
   const rawKey = authHeader.slice('Bearer '.length).trim();
   const keyHash = sha256Hex(rawKey);
-  const reg = apiKeyRegistry.get(keyHash);
+  let reg = apiKeyRegistry.get(keyHash);
+
+  // Always check Firestore lookup when missing, or if revoked status needs to be respected across devices
+  const firestoreLookup = await verifyApiKeyInFirestore(keyHash);
+  if (firestoreLookup) {
+    reg = {
+      ...firestoreLookup,
+      requestTimestamps: reg?.requestTimestamps ?? [],
+      tokenBuckets: reg?.tokenBuckets ?? [],
+    };
+    apiKeyRegistry.set(keyHash, reg);
+  } else if (!reg) {
+    const envMatch = getEnvKeyHashes().some((h) => matchesHashTimingSafe(keyHash, h));
+    if (envMatch) {
+      reg = {
+        keyHash,
+        keyPrefix: rawKey.slice(0, 16),
+        ownerId: 'env',
+        rpmLimit: 120,
+        tpmLimit: 240000,
+        dailyTokenLimit: 10000000,
+        status: 'active',
+        requestTimestamps: [],
+        tokenBuckets: [],
+      };
+      apiKeyRegistry.set(keyHash, reg);
+    }
+  }
 
   if (!reg) {
-    res.status(401).json({ error: { message: 'API key not registered on this server yet. Open the ria app while signed in to sync your active keys.', type: 'auth_error' } });
+    res.status(401).json({ error: { message: 'Invalid or unrecognized API key. Generate a key in ria under API & Sandbox and try again.', type: 'auth_error' } });
     return;
   }
   if (reg.status !== 'active') {

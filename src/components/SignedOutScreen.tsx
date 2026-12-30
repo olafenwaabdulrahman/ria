@@ -92,9 +92,13 @@ export function SignedOutScreen({
                 onClick={onContinueOffline}
                 className="h-[44px] px-5 text-sm font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-[#131b2b] border border-slate-300 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
               >
-                Use offline WASM mode
+                Chat with ria (no sign-in)
               </button>
             </div>
+
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Guest chats use Cloud Brain and are never saved — they disappear when you close the browser or app.
+            </p>
 
             {authNotice && (
               <p className="text-sm text-rose-600 dark:text-rose-400">

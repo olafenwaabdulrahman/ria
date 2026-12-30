@@ -1,0 +1,802 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { GoogleGenAI } from '@google/genai';
+import { z } from 'zod';
+import {
+  buildContextualQuery,
+  resolveMultiTurnResponse,
+  type ChatTurn,
+} from '../../src/lib/riaContext';
+
+interface NetlifyEvent {
+  httpMethod: string;
+  path: string;
+  rawUrl?: string;
+  headers: Record<string, string | undefined>;
+  body: string | null;
+  isBase64Encoded?: boolean;
+}
+
+interface NetlifyResponse {
+  statusCode: number;
+  headers: Record<string, string>;
+  body: string;
+}
+
+interface BrainKnowledgeItem {
+  intent: string;
+  prompt: string;
+  response: string;
+}
+
+interface BrainSnapshot {
+  version: string;
+  knowledge: BrainKnowledgeItem[];
+  fetchedAt: number;
+}
+
+interface PictureSample {
+  id: string;
+  title: string;
+  tags: string;
+  svg: string;
+  css: string;
+  description: string;
+}
+
+interface RegisteredKey {
+  keyHash: string;
+  keyPrefix: string;
+  ownerId: string;
+  rpmLimit: number;
+  tpmLimit: number;
+  dailyTokenLimit: number;
+  status: 'active' | 'revoked';
+}
+
+const CORS_HEADERS: Record<string, string> = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With',
+  'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+};
+
+const apiKeyRegistry = new Map<string, RegisteredKey>();
+let cachedBrain: BrainSnapshot | null = null;
+let cachedPictures: { items: PictureSample[]; fetchedAt: number } | null = null;
+
+function jsonResponse(statusCode: number, data: unknown): NetlifyResponse {
+  return {
+    statusCode,
+    headers: { ...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8' },
+    body: JSON.stringify(data),
+  };
+}
+
+function sha256Hex(raw: string): string {
+  return crypto.createHash('sha256').update(raw).digest('hex');
+}
+
+function matchesHashTimingSafe(candidateHex: string, targetHex: string): boolean {
+  const a = Buffer.from(candidateHex, 'hex');
+  const b = Buffer.from(targetHex, 'hex');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function getEnvKeyHashes(): string[] {
+  const raw = process.env.RIA_API_KEYS || '';
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((entry) => (/^[a-f0-9]{64}$/i.test(entry) ? entry.toLowerCase() : sha256Hex(entry)));
+}
+
+function estimateTokens(str: string): number {
+  return str ? Math.max(1, Math.ceil(str.length / 4)) : 0;
+}
+
+function sanitizeSvg(raw: string): string {
+  return raw
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<foreignObject[\s\S]*?<\/foreignObject>/gi, '')
+    .replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/javascript:/gi, '')
+    .trim();
+}
+
+function loadFirebaseConfig(): { projectId: string; databaseId: string } {
+  const envProject = process.env.FIREBASE_PROJECT_ID;
+  const envDb = process.env.FIREBASE_DATABASE_ID;
+  if (envProject && envDb) {
+    return { projectId: envProject, databaseId: envDb };
+  }
+  const candidates = [
+    path.resolve(process.cwd(), 'firebase-applet-config.json'),
+    path.resolve(process.cwd(), '..', '..', 'firebase-applet-config.json'),
+  ];
+  for (const file of candidates) {
+    try {
+      if (fs.existsSync(file)) {
+        const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as {
+          projectId?: string;
+          firestoreDatabaseId?: string;
+        };
+        if (parsed.projectId && parsed.firestoreDatabaseId) {
+          return { projectId: parsed.projectId, databaseId: parsed.firestoreDatabaseId };
+        }
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+  return {
+    projectId: 'gen-lang-client-0543446963',
+    databaseId: 'ai-studio-78d70e61-5b49-4c50-9997-f8fd5dbf4409',
+  };
+}
+
+interface FirestoreField {
+  stringValue?: string;
+  integerValue?: string;
+  doubleValue?: number;
+  booleanValue?: boolean;
+}
+
+function strField(fields: Record<string, FirestoreField> | undefined, key: string): string {
+  return fields?.[key]?.stringValue ?? '';
+}
+
+function numField(fields: Record<string, FirestoreField> | undefined, key: string): number {
+  const f = fields?.[key];
+  if (!f) return 0;
+  if (typeof f.doubleValue === 'number') return f.doubleValue;
+  if (f.integerValue !== undefined) return Number(f.integerValue) || 0;
+  return 0;
+}
+
+function boolField(fields: Record<string, FirestoreField> | undefined, key: string): boolean {
+  return Boolean(fields?.[key]?.booleanValue);
+}
+
+async function fetchPublicBrain(): Promise<BrainSnapshot | null> {
+  if (cachedBrain && Date.now() - cachedBrain.fetchedAt < 60_000) {
+    return cachedBrain;
+  }
+  try {
+    const { projectId, databaseId } = loadFirebaseConfig();
+    const base = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents`;
+    const manifestRes = await fetch(`${base}/riaBrain/global`);
+    if (!manifestRes.ok) return cachedBrain;
+    const manifestDoc = (await manifestRes.json()) as { fields?: Record<string, FirestoreField> };
+    const fields = manifestDoc.fields;
+    if (!fields || !boolField(fields, 'isPublic')) return null;
+
+    const version = strField(fields, 'version') || '1.0.0';
+    const shardCount = Math.min(20, Math.max(1, numField(fields, 'shardCount') || 1));
+    const safeVer = version.trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+
+    const parts: string[] = [];
+    for (let i = 0; i < shardCount; i++) {
+      let shardRes = await fetch(`${base}/riaBrainShards/v_${safeVer}_shard_${i}`);
+      if (!shardRes.ok && i === 0) {
+        shardRes = await fetch(`${base}/riaBrainShards/shard_0`);
+      }
+      if (!shardRes.ok) continue;
+      const shardDoc = (await shardRes.json()) as { fields?: Record<string, FirestoreField> };
+      const payload = strField(shardDoc.fields, 'payload');
+      if (payload) parts.push(payload);
+    }
+
+    if (parts.length === 0) return cachedBrain;
+    const assembled = JSON.parse(parts.join('')) as { knowledge?: Array<{ intent?: string; prompt?: string; response?: string }> };
+    if (!Array.isArray(assembled.knowledge)) return cachedBrain;
+
+    cachedBrain = {
+      version,
+      knowledge: assembled.knowledge.slice(0, 250).map((k) => ({
+        intent: String(k.intent || 'general').slice(0, 64),
+        prompt: String(k.prompt || '').slice(0, 600),
+        response: String(k.response || '').slice(0, 4000),
+      })),
+      fetchedAt: Date.now(),
+    };
+    return cachedBrain;
+  } catch {
+    return cachedBrain;
+  }
+}
+
+async function fetchPublicPictures(): Promise<PictureSample[]> {
+  if (cachedPictures && Date.now() - cachedPictures.fetchedAt < 60_000) {
+    return cachedPictures.items;
+  }
+  try {
+    const { projectId, databaseId } = loadFirebaseConfig();
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/riaPictureTraining?pageSize=50`;
+    const res = await fetch(url);
+    if (!res.ok) return cachedPictures?.items ?? [];
+    const data = (await res.json()) as {
+      documents?: Array<{ name?: string; fields?: Record<string, FirestoreField> }>;
+    };
+    const items: PictureSample[] = [];
+    for (const docItem of data.documents ?? []) {
+      const f = docItem.fields;
+      if (!f || !boolField(f, 'isPublic')) continue;
+      const svg = sanitizeSvg(strField(f, 'svg'));
+      if (!svg.includes('<svg')) continue;
+      items.push({
+        id: (docItem.name || '').split('/').pop() || `pic_${items.length}`,
+        title: strField(f, 'title') || 'Untitled',
+        tags: strField(f, 'tags'),
+        svg,
+        css: strField(f, 'css'),
+        description: strField(f, 'description'),
+      });
+    }
+    cachedPictures = { items, fetchedAt: Date.now() };
+    return items;
+  } catch {
+    return cachedPictures?.items ?? [];
+  }
+}
+
+async function verifyApiKeyInFirestore(keyHash: string): Promise<RegisteredKey | null> {
+  if (!/^[a-f0-9]{64}$/.test(keyHash)) return null;
+  try {
+    const { projectId, databaseId } = loadFirebaseConfig();
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/apiKeyLookup/${keyHash}`;
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    const docData = (await res.json()) as { fields?: Record<string, FirestoreField> };
+    const f = docData.fields;
+    if (!f) return null;
+    return {
+      keyHash,
+      keyPrefix: strField(f, 'keyPrefix') || 'ria_live_',
+      ownerId: strField(f, 'ownerId') || 'user',
+      rpmLimit: Math.max(1, numField(f, 'rpmLimit') || 60),
+      tpmLimit: Math.max(100, numField(f, 'tpmLimit') || 120000),
+      dailyTokenLimit: Math.max(1000, numField(f, 'dailyTokenLimit') || 1000000),
+      status: strField(f, 'status') === 'revoked' ? 'revoked' : 'active',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function matchPicture(prompt: string, pool: PictureSample[]): PictureSample | null {
+  if (pool.length === 0) return null;
+  const stop = new Set(['draw', 'create', 'generate', 'make', 'render', 'show', 'me', 'an', 'a', 'the', 'image', 'visual', 'svg', 'diagram', 'illustration', 'picture', 'art', 'of']);
+  const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(Boolean);
+  const qTokens = norm(prompt).filter((t) => !stop.has(t));
+  if (qTokens.length === 0) return null;
+  const qSet = new Set(qTokens);
+  let best: { pic: PictureSample; score: number } | null = null;
+  for (const pic of pool) {
+    const dTokens = norm(`${pic.title} ${pic.tags} ${pic.description}`);
+    if (dTokens.length === 0) continue;
+    const dSet = new Set(dTokens);
+    let hits = 0;
+    qSet.forEach((t) => {
+      if (dSet.has(t) || dTokens.some((dt) => dt.length >= 3 && (dt.includes(t) || t.includes(dt)))) hits++;
+    });
+    const bonus = prompt.toLowerCase().includes(pic.title.toLowerCase()) && pic.title.length >= 3 ? 0.35 : 0;
+    const score = hits / Math.max(1, qSet.size) + bonus;
+    if (score >= 0.45 && (!best || score > best.score)) best = { pic, score };
+  }
+  return best ? best.pic : null;
+}
+
+function scoreLocalTokens(query: string, doc: string): number {
+  const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(Boolean);
+  const qSet = new Set(norm(query));
+  const dSet = new Set(norm(doc));
+  if (qSet.size === 0 || dSet.size === 0) return 0;
+  let hits = 0;
+  qSet.forEach((t) => {
+    if (dSet.has(t)) hits++;
+  });
+  return hits / Math.sqrt(qSet.size * dSet.size);
+}
+
+function safeEvalArithmetic(expr: string): number | null {
+  const cleaned = expr.replace(/\s+/g, '');
+  if (!cleaned || !/^[0-9+\-*/().]+$/.test(cleaned) || !/[+\-*/]/.test(cleaned)) return null;
+  try {
+    const tokens = cleaned.match(/\d+(?:\.\d+)?|[+\-*/()]/g);
+    if (!tokens) return null;
+    const out: Array<number | string> = [];
+    const ops: string[] = [];
+    const prec: Record<string, number> = { '+': 1, '-': 1, '*': 2, '/': 2 };
+    for (const t of tokens) {
+      if (/^\d/.test(t)) out.push(parseFloat(t));
+      else if (t === '(') ops.push(t);
+      else if (t === ')') {
+        while (ops.length && ops[ops.length - 1] !== '(') out.push(ops.pop()!);
+        ops.pop();
+      } else {
+        while (ops.length && prec[ops[ops.length - 1]] >= prec[t]) out.push(ops.pop()!);
+        ops.push(t);
+      }
+    }
+    while (ops.length) out.push(ops.pop()!);
+    const stack: number[] = [];
+    for (const t of out) {
+      if (typeof t === 'number') stack.push(t);
+      else {
+        const b = stack.pop();
+        const a = stack.pop();
+        if (a === undefined || b === undefined) return null;
+        if (t === '+') stack.push(a + b);
+        else if (t === '-') stack.push(a - b);
+        else if (t === '*') stack.push(a * b);
+        else if (t === '/') stack.push(b === 0 ? NaN : a / b);
+      }
+    }
+    return stack.length === 1 && Number.isFinite(stack[0]) ? stack[0] : null;
+  } catch {
+    return null;
+  }
+}
+
+function getHeader(headers: Record<string, string | undefined>, name: string): string {
+  const target = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === target && v) return v;
+  }
+  return '';
+}
+
+function normalizeApiPath(rawPath: string): string {
+  const stripped = rawPath
+    .replace(/^\/\.netlify\/functions\/api/, '')
+    .replace(/^\/api/, '');
+  const clean = stripped.startsWith('/') ? stripped : `/${stripped}`;
+  return clean.replace(/\/+$/, '') || '/';
+}
+
+const V1ContentPartSchema = z.union([
+  z.string(),
+  z.array(z.object({ type: z.string(), text: z.string().optional() })),
+]);
+
+const V1ChatSchema = z
+  .object({
+    model: z.string().default('ria-core'),
+    messages: z
+      .array(
+        z.object({
+          role: z.enum(['system', 'user', 'assistant', 'developer', 'tool']),
+          content: V1ContentPartSchema.nullable().optional(),
+        })
+      )
+      .min(1)
+      .max(60),
+    stream: z.boolean().optional(),
+    thinking_level: z.enum(['minimal', 'low', 'medium', 'high']).optional(),
+    web_search: z.boolean().optional(),
+  })
+  .passthrough();
+
+function extractMessageText(content: string | Array<{ type: string; text?: string }> | null | undefined): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .filter((p) => p && typeof p.text === 'string')
+      .map((p) => p.text!)
+      .join('\n');
+  }
+  return '';
+}
+
+function buildCompletionResponse(opts: {
+  id: string;
+  model: string;
+  content: string;
+  stream?: boolean;
+  promptTokens: number;
+  outputTokens: number;
+  riaMeta: Record<string, unknown>;
+}): NetlifyResponse {
+  const created = Math.floor(Date.now() / 1000);
+  if (opts.stream) {
+    const chunk1 = {
+      id: opts.id,
+      object: 'chat.completion.chunk',
+      created,
+      model: opts.model,
+      choices: [{ index: 0, delta: { role: 'assistant', content: opts.content }, finish_reason: null }],
+    };
+    const chunk2 = {
+      id: opts.id,
+      object: 'chat.completion.chunk',
+      created,
+      model: opts.model,
+      choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+    };
+    return {
+      statusCode: 200,
+      headers: {
+        ...CORS_HEADERS,
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+      },
+      body: `data: ${JSON.stringify(chunk1)}\n\ndata: ${JSON.stringify(chunk2)}\n\ndata: [DONE]\n\n`,
+    };
+  }
+  return jsonResponse(200, {
+    id: opts.id,
+    object: 'chat.completion',
+    created,
+    model: opts.model,
+    choices: [{ index: 0, message: { role: 'assistant', content: opts.content }, finish_reason: 'stop' }],
+    usage: {
+      prompt_tokens: opts.promptTokens,
+      completion_tokens: opts.outputTokens,
+      total_tokens: opts.promptTokens + opts.outputTokens,
+    },
+    ria_meta: opts.riaMeta,
+  });
+}
+
+export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
+  if (event.httpMethod === 'OPTIONS') {
+    return { statusCode: 204, headers: CORS_HEADERS, body: '' };
+  }
+
+  const route = normalizeApiPath(event.path || '/');
+  const rawBody = event.body
+    ? event.isBase64Encoded
+      ? Buffer.from(event.body, 'base64').toString('utf8')
+      : event.body
+    : '';
+  let body: Record<string, unknown> = {};
+  if (rawBody) {
+    try {
+      body = JSON.parse(rawBody) as Record<string, unknown>;
+    } catch {
+      return jsonResponse(400, { error: { message: 'Invalid JSON body.', type: 'invalid_request_error' } });
+    }
+  }
+
+  // Health
+  if (event.httpMethod === 'GET' && route === '/health') {
+    return jsonResponse(200, {
+      ok: true,
+      runtime: 'netlify-functions',
+      geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+      paystackConfigured: Boolean(process.env.PAYSTACK_SECRET_KEY),
+      apiKeysConfigured: getEnvKeyHashes().length > 0 || apiKeyRegistry.size > 0,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  // Brain sync & status
+  if (event.httpMethod === 'GET' && route === '/brain/status') {
+    const brain = await fetchPublicBrain();
+    const pics = await fetchPublicPictures();
+    return jsonResponse(200, {
+      deployed: Boolean(brain),
+      version: brain?.version || null,
+      knowledgeCount: brain?.knowledge.length || 0,
+      pictureCount: pics.length,
+    });
+  }
+
+  if (event.httpMethod === 'POST' && (route === '/brain/sync' || route === '/brain/pictures-sync')) {
+    if (route === '/brain/sync' && typeof body.version === 'string' && Array.isArray(body.knowledge)) {
+      cachedBrain = {
+        version: body.version.slice(0, 32),
+        knowledge: (body.knowledge as Array<{ intent?: string; prompt?: string; response?: string }>)
+          .slice(0, 250)
+          .map((k) => ({
+            intent: String(k.intent || 'general').slice(0, 64),
+            prompt: String(k.prompt || '').slice(0, 600),
+            response: String(k.response || '').slice(0, 4000),
+          })),
+        fetchedAt: Date.now(),
+      };
+    }
+    return jsonResponse(200, { ok: true });
+  }
+
+  // Key register/revoke (warm container compatibility)
+  if (event.httpMethod === 'POST' && route === '/keys/register') {
+    const keyHash = String(body.keyHash || '');
+    if (/^[a-f0-9]{64}$/.test(keyHash)) {
+      apiKeyRegistry.set(keyHash, {
+        keyHash,
+        keyPrefix: String(body.keyPrefix || 'ria_live_').slice(0, 24),
+        ownerId: String(body.ownerId || 'user').slice(0, 128),
+        rpmLimit: Number(body.rpmLimit || 60),
+        tpmLimit: Number(body.tpmLimit || 120000),
+        dailyTokenLimit: Number(body.dailyTokenLimit || 1000000),
+        status: body.status === 'revoked' ? 'revoked' : 'active',
+      });
+    }
+    return jsonResponse(200, { ok: true });
+  }
+
+  if (event.httpMethod === 'DELETE' && route.startsWith('/keys/')) {
+    const keyHash = route.slice('/keys/'.length);
+    const existing = apiKeyRegistry.get(keyHash);
+    if (existing) existing.status = 'revoked';
+    return jsonResponse(200, { ok: true });
+  }
+
+  // Cloud Brain Chat (public — supports guest sessions without sign-in)
+  if (event.httpMethod === 'POST' && route === '/brain/chat') {
+    const startedAt = Date.now();
+    const message = String(body.message || '').trim();
+    if (!message) {
+      return jsonResponse(400, { error: 'Message is required.' });
+    }
+    const rawHistory = Array.isArray(body.history) ? (body.history as Array<{ role?: string; content?: string }>) : [];
+    const history: ChatTurn[] = rawHistory
+      .filter((h) => (h.role === 'user' || h.role === 'assistant') && typeof h.content === 'string')
+      .map((h) => ({ role: h.role as 'user' | 'assistant', content: String(h.content) }));
+    const memories = Array.isArray(body.memories)
+      ? (body.memories as Array<{ title?: string; content?: string }>)
+      : [];
+
+    const [brain, pictures] = await Promise.all([fetchPublicBrain(), fetchPublicPictures()]);
+    const modelName = brain ? `ria-core-v${brain.version}` : 'ria-core-cloud';
+    const thoughts: string[] = [
+      `Cloud Brain: ${modelName} · History: ${history.length} turn(s)`,
+    ];
+
+    const strippedMath = message.replace(/^(?:what is|calculate|compute|solve|=)\s+/i, '').replace(/\?$/, '').trim();
+    const mathVal = safeEvalArithmetic(strippedMath);
+    if (mathVal !== null) {
+      const text = `**Result:** \`${mathVal}\`\n\nComputed natively by ria Cloud Brain from \`${strippedMath}\`.`;
+      const input = estimateTokens(message);
+      const output = estimateTokens(text);
+      return jsonResponse(200, {
+        text,
+        model: modelName,
+        thinkingSummary: [...thoughts, `Evaluated arithmetic: ${strippedMath} = ${mathVal}`].join('\n'),
+        generatedFiles: [],
+        tokens: { input, output, thinking: 8, total: input + output + 8 },
+        latencyMs: Math.max(1, Date.now() - startedAt),
+      });
+    }
+
+    const multiTurn = resolveMultiTurnResponse(message, history);
+    if (multiTurn) {
+      const input = estimateTokens(message + history.slice(-6).map((h) => h.content).join(' '));
+      const output = estimateTokens(multiTurn.reply);
+      const thinking = estimateTokens(multiTurn.reason);
+      return jsonResponse(200, {
+        text: multiTurn.reply,
+        model: modelName,
+        thinkingSummary: [...thoughts, multiTurn.reason].join('\n'),
+        generatedFiles: [],
+        tokens: { input, output, thinking, total: input + output + thinking },
+        latencyMs: Math.max(1, Date.now() - startedAt),
+      });
+    }
+
+    let visualSvg: { title: string; svg: string; description: string; css?: string } | undefined;
+    const parts: string[] = [];
+    if (/(draw|create|generate|make|render|show)\s+(an?\s+)?(image|visual|svg|diagram|illustration|picture|art)/i.test(message)) {
+      const matched = matchPicture(message, pictures);
+      if (matched) {
+        visualSvg = {
+          title: matched.title,
+          svg: matched.svg,
+          description: matched.description || `Matched trained picture (${matched.tags || matched.title}).`,
+          css: matched.css || undefined,
+        };
+        thoughts.push(`Matched trained picture "${matched.title}".`);
+        parts.push(`Here is the trained visual **${matched.title}**. Download it as SVG, PNG, or copy its CSS below.`);
+      }
+    }
+
+    const contextualQuery = buildContextualQuery(message, history);
+    const bestMem = memories
+      .map((m) => ({ m, score: scoreLocalTokens(contextualQuery, `${m.title || ''} ${m.content || ''}`) }))
+      .sort((a, b) => b.score - a.score)[0];
+    const bestKnow = brain
+      ? brain.knowledge
+          .map((k) => ({ k, score: scoreLocalTokens(contextualQuery, `${k.prompt} ${k.intent} ${k.response.slice(0, 200)}`) }))
+          .sort((a, b) => b.score - a.score)[0]
+      : undefined;
+
+    if (!visualSvg) {
+      if (bestMem && bestMem.score >= 0.28 && (!bestKnow || bestMem.score >= bestKnow.score)) {
+        thoughts.push(`Matched memory "${bestMem.m.title}".`);
+        parts.push(`${bestMem.m.content}\n\n*Retrieved from your memory (${bestMem.m.title}).*`);
+      } else if (bestKnow && bestKnow.score >= 0.16) {
+        thoughts.push(`Matched cloud brain "${bestKnow.k.intent}" (score ${bestKnow.score.toFixed(2)}).`);
+        parts.push(bestKnow.k.response);
+      } else if (!brain || brain.knowledge.length === 0) {
+        parts.push(
+          `I'm running on **ria Cloud Brain**. I remember facts inside this chat—try telling me *"I am in the kitchen"* and then ask *"where am I?"*.\n\n` +
+            `No public trained checkpoint is available yet. The Admin can train and deploy one in **Brain & Training**.`
+        );
+      } else {
+        parts.push(
+          `I have not been trained directly on "${message.slice(0, 80)}" yet. Keep chatting—I track facts across turns inside this conversation.`
+        );
+      }
+    }
+
+    const text = parts.join('\n\n');
+    const input = estimateTokens(message + history.slice(-4).map((h) => h.content).join(' '));
+    const output = estimateTokens(text);
+    const thinking = estimateTokens(thoughts.join(' '));
+    return jsonResponse(200, {
+      text,
+      model: modelName,
+      thinkingSummary: thoughts.join('\n'),
+      generatedFiles: [],
+      visualSvg,
+      tokens: { input, output, thinking, total: input + output + thinking },
+      latencyMs: Math.max(1, Date.now() - startedAt),
+    });
+  }
+
+  // OpenAI-compatible GET /api/v1/models
+  if (event.httpMethod === 'GET' && route === '/v1/models') {
+    const brain = await fetchPublicBrain();
+    const created = Math.floor(Date.now() / 1000);
+    const models = [
+      { id: 'ria-core', object: 'model', created, owned_by: 'ria' },
+      { id: 'ria-1-fast', object: 'model', created, owned_by: 'ria' },
+      { id: 'ria-1-lite', object: 'model', created, owned_by: 'ria' },
+    ];
+    if (brain?.version) {
+      models.push({ id: `ria-core-v${brain.version}`, object: 'model', created, owned_by: 'ria' });
+    }
+    return jsonResponse(200, { object: 'list', data: models });
+  }
+
+  if (event.httpMethod === 'GET' && route.startsWith('/v1/models/')) {
+    const requested = decodeURIComponent(route.slice('/v1/models/'.length));
+    const brain = await fetchPublicBrain();
+    const allowed = ['ria-core', 'ria-1-fast', 'ria-1-lite', ...(brain?.version ? [`ria-core-v${brain.version}`] : [])];
+    if (!allowed.includes(requested)) {
+      return jsonResponse(404, { error: { message: `Model "${requested}" not found.`, type: 'invalid_request_error' } });
+    }
+    return jsonResponse(200, { id: requested, object: 'model', created: Math.floor(Date.now() / 1000), owned_by: 'ria' });
+  }
+
+  // OpenAI-compatible POST /api/v1/chat/completions
+  if (event.httpMethod === 'POST' && route === '/v1/chat/completions') {
+    const authHeader = getHeader(event.headers, 'authorization');
+    if (!authHeader.startsWith('Bearer ria_live_')) {
+      return jsonResponse(401, {
+        error: { message: 'Missing or invalid Bearer API key. Expected format: Bearer ria_live_...', type: 'auth_error' },
+      });
+    }
+    const rawKey = authHeader.slice('Bearer '.length).trim();
+    const keyHash = sha256Hex(rawKey);
+    const envAuthorized = getEnvKeyHashes().some((h) => matchesHashTimingSafe(keyHash, h));
+    const lookupRecord = envAuthorized ? null : await verifyApiKeyInFirestore(keyHash);
+    const reg = lookupRecord || apiKeyRegistry.get(keyHash);
+
+    if (lookupRecord) {
+      apiKeyRegistry.set(keyHash, lookupRecord);
+    }
+
+    if (!envAuthorized && (!reg || reg.status !== 'active')) {
+      return jsonResponse(reg?.status === 'revoked' ? 403 : 401, {
+        error: {
+          message: reg?.status === 'revoked'
+            ? 'API key has been revoked.'
+            : 'Invalid or unrecognized API key. Generate a key in ria under API & Sandbox and try again.',
+          type: 'auth_error',
+        },
+      });
+    }
+
+    const parsed = V1ChatSchema.safeParse(body);
+    if (!parsed.success) {
+      return jsonResponse(400, { error: { message: 'Invalid request body.', type: 'invalid_request_error' } });
+    }
+
+    const normalizedMessages = parsed.data.messages.map((m) => ({
+      role: m.role === 'developer' ? 'system' : m.role === 'tool' ? 'user' : m.role,
+      content: extractMessageText(m.content),
+    }));
+
+    const promptText = normalizedMessages.map((m) => m.content).join('\n');
+    const estPrompt = estimateTokens(promptText);
+    const startedAt = Date.now();
+    const reqId = `chatcmpl_${crypto.randomBytes(8).toString('hex')}`;
+    const modelName = parsed.data.model || 'ria-core';
+
+    if (modelName === 'ria-core' || modelName.startsWith('ria-core')) {
+      const brain = await fetchPublicBrain();
+      const lastUserIdx = [...normalizedMessages].map((m) => m.role).lastIndexOf('user');
+      const lastUser = lastUserIdx >= 0 ? normalizedMessages[lastUserIdx].content : '';
+      const historyTurns: ChatTurn[] = normalizedMessages
+        .slice(0, Math.max(0, lastUserIdx))
+        .filter((m): m is { role: 'user' | 'assistant'; content: string } => m.role !== 'system');
+
+      const multiTurn = resolveMultiTurnResponse(lastUser, historyTurns);
+      let content = '';
+      if (multiTurn) {
+        content = multiTurn.reply;
+      } else if (!brain || brain.knowledge.length === 0) {
+        content = 'Hello from ria-core! Train and deploy a public checkpoint in Brain & Training to unlock custom knowledge.';
+      } else {
+        const contextual = buildContextualQuery(lastUser, historyTurns);
+        const scored = brain.knowledge
+          .map((k) => ({ k, score: scoreLocalTokens(contextual, `${k.prompt} ${k.intent} ${k.response.slice(0, 180)}`) }))
+          .sort((a, b) => b.score - a.score);
+        if (scored[0] && scored[0].score > 0.14) {
+          content = scored[0].k.response;
+        } else {
+          content = `ria-core v${brain.version} has not been trained directly on "${lastUser.slice(0, 80)}". Train a matching example in Brain & Training to improve coverage.`;
+        }
+      }
+      const outputTokens = estimateTokens(content);
+      return buildCompletionResponse({
+        id: reqId,
+        model: modelName,
+        content,
+        stream: parsed.data.stream,
+        promptTokens: estPrompt,
+        outputTokens,
+        riaMeta: {
+          key_prefix: rawKey.slice(0, 16),
+          upstream_model: brain ? `ria-core-v${brain.version}` : 'ria-core-cloud',
+          latency_ms: Math.max(1, Date.now() - startedAt),
+          cost_usd: 0,
+        },
+      });
+    }
+
+    if (!process.env.GEMINI_API_KEY) {
+      return jsonResponse(503, {
+        error: { message: 'This model requires GEMINI_API_KEY in Netlify environment variables. Use "ria-core" for ria\'s own brain.', type: 'server_error' },
+      });
+    }
+
+    const upstreamModel = modelName === 'ria-1-lite' ? 'gemini-3.5-flash-lite' : 'gemini-helium';
+    const systemMsg = normalizedMessages.find((m) => m.role === 'system')?.content;
+    const inputSteps = normalizedMessages
+      .filter((m) => m.role !== 'system')
+      .map((m) => ({
+        type: m.role === 'user' ? 'user_input' : 'model_output',
+        content: [{ type: 'text', text: m.content || ' ' }],
+      }));
+
+    try {
+      const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+      const payload: Record<string, unknown> = {
+        model: upstreamModel,
+        input: inputSteps,
+        system_instruction: systemMsg || 'You are ria, accessed via the ria Developer REST API.',
+        generation_config: { thinking_level: parsed.data.thinking_level || 'low' },
+        store: false,
+      };
+      if (parsed.data.web_search) payload.tools = [{ type: 'google_search' }];
+      const interaction = await ai.interactions.create(payload as never);
+      const content = interaction.output_text || '';
+      const outputTokens = estimateTokens(content);
+      return buildCompletionResponse({
+        id: reqId,
+        model: modelName,
+        content,
+        stream: parsed.data.stream,
+        promptTokens: estPrompt,
+        outputTokens,
+        riaMeta: {
+          key_prefix: rawKey.slice(0, 16),
+          upstream_model: upstreamModel,
+          latency_ms: Math.max(1, Date.now() - startedAt),
+          cost_usd: 0,
+        },
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Upstream model request failed.';
+      return jsonResponse(502, { error: { message, type: 'upstream_error' } });
+    }
+  }
+
+  return jsonResponse(404, { error: { message: `API route not found: ${route}`, type: 'not_found_error' } });
+}

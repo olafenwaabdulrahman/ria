@@ -6,3 +6,6 @@ coverage/
 *.log
 .env*
 !.env.example
+.ria_api_keys.json
+.netlify/
+

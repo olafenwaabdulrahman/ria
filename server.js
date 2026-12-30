@@ -147,7 +147,11 @@ function resolveMultiTurnResponse(prompt, history) {
   const lower = trimmed.toLowerCase().replace(/[?!.]+$/g, "").trim();
   const facts = extractSessionFacts(history);
   const byKey = new Map(facts.map((f) => [f.key, f]));
-  if (/^(?:where am i|where i am|what room am i in|what place am i|where did i say i am|where are we|tell me where i am)(?:\s+(?:right now|now|currently|again))?$/.test(lower)) {
+  if (/^(?:(?:can you\s+)?(?:guess|tell me)\s+)?where\s+(?:(?:do|did)\s+you\s+think|would\s+you\s+say|did\s+i\s+say)?\s*(?:(?:am|are)\s+(?:i|we)|(?:i|we)\s+(?:am|are))(?:\s+(?:located|currently|sitting|standing|staying|supposed to be|right now|now|again))*$/.test(
+    lower
+  ) || /^(?:what room am i in|what place am i|what location am i in|do you know where i am|where are we)(?:\s+(?:right now|now|currently|again))?$/.test(
+    lower
+  )) {
     const loc = byKey.get("location");
     if (loc) {
       return {
@@ -162,7 +166,9 @@ function resolveMultiTurnResponse(prompt, history) {
       confidence: 0.85
     };
   }
-  if (/^(?:what is my name|what's my name|whats my name|who am i|do you know my name|tell me my name|what did i say my name is)$/.test(lower)) {
+  if (/^(?:what\s+(?:is|'s|s|do you think|did i say)\s+(?:is\s+)?my name(?:\s+is)?|who\s+(?:am i|do you think i am)|do you (?:know|remember) my name|tell me my name|guess my name)$/.test(
+    lower
+  )) {
     const name = byKey.get("name");
     if (name) {
       return {
@@ -172,7 +178,7 @@ function resolveMultiTurnResponse(prompt, history) {
       };
     }
     const role = byKey.get("role");
-    if (role && lower === "who am i") {
+    if (role && lower.includes("who")) {
       return {
         reply: `You mentioned you are a **${role.value}**. You haven't shared your name in this chat yet.`,
         reason: `Recalled role fact from chat history: "${role.rawStatement}".`,
@@ -185,7 +191,9 @@ function resolveMultiTurnResponse(prompt, history) {
       confidence: 0.82
     };
   }
-  if (/^(?:what am i doing|what did i say i am doing|what's my activity|what am i up to)(?:\s+(?:right now|now))?$/.test(lower)) {
+  if (/^(?:what\s+(?:am i|do you think i am|do you think i'm|did i say i am|did i say i'm)\s+(?:doing|up to)|what's my activity|do you know what i am doing|do you know what i'm doing)(?:\s+(?:right now|now))?$/.test(
+    lower
+  )) {
     const act = byKey.get("activity");
     if (act) {
       return {
@@ -195,7 +203,7 @@ function resolveMultiTurnResponse(prompt, history) {
       };
     }
   }
-  if (/^(?:how am i feeling|how do i feel|what is my mood)$/.test(lower)) {
+  if (/^(?:how\s+(?:am i|do i|do you think i am|do you think i'm|did i say i am)\s+feel(?:ing)?|what is my mood|what's my mood)$/.test(lower)) {
     const feel = byKey.get("feeling");
     if (feel) {
       return {
@@ -205,8 +213,8 @@ function resolveMultiTurnResponse(prompt, history) {
       };
     }
   }
-  if (/^(?:what am i holding|what am i carrying|what do i have|what did i buy)$/.test(lower)) {
-    const key = lower.includes("buy") ? "bought" : "holding";
+  if (/^(?:what\s+(?:am i|do you think i am|did i say i am)\s+(?:holding|carrying)|what\s+(?:do i|did i)\s+(?:have|buy)|what do you think i bought)$/.test(lower)) {
+    const key = lower.includes("buy") || lower.includes("bought") ? "bought" : "holding";
     const item = byKey.get(key) || byKey.get("holding") || byKey.get("bought");
     if (item) {
       return {
@@ -216,7 +224,7 @@ function resolveMultiTurnResponse(prompt, history) {
       };
     }
   }
-  if (/^(?:what do i do|what is my job|what's my job|what is my role|what is my profession)$/.test(lower)) {
+  if (/^(?:what\s+(?:do i do|do you think i do|is my job|'s my job|is my role|is my profession|did i say i do))$/.test(lower)) {
     const role = byKey.get("role");
     if (role) {
       return {
@@ -391,8 +399,100 @@ function estimateTokens(str) {
   return str ? Math.max(1, Math.ceil(str.length / 4)) : 0;
 }
 var apiKeyRegistry = /* @__PURE__ */ new Map();
+var KEY_CACHE_FILE = path.resolve(process.cwd(), ".ria_api_keys.json");
+function loadPersistedKeys() {
+  try {
+    if (!fs.existsSync(KEY_CACHE_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(KEY_CACHE_FILE, "utf8"));
+    if (!Array.isArray(raw)) return;
+    for (const k of raw) {
+      if (k && /^[a-f0-9]{64}$/.test(k.keyHash)) {
+        apiKeyRegistry.set(k.keyHash, {
+          ...k,
+          requestTimestamps: [],
+          tokenBuckets: []
+        });
+      }
+    }
+  } catch {
+  }
+}
+function savePersistedKeys() {
+  try {
+    const serialized = Array.from(apiKeyRegistry.values()).map((k) => ({
+      keyHash: k.keyHash,
+      keyPrefix: k.keyPrefix,
+      ownerId: k.ownerId,
+      rpmLimit: k.rpmLimit,
+      tpmLimit: k.tpmLimit,
+      dailyTokenLimit: k.dailyTokenLimit,
+      status: k.status
+    }));
+    fs.writeFileSync(KEY_CACHE_FILE, JSON.stringify(serialized), "utf8");
+  } catch {
+  }
+}
+loadPersistedKeys();
 function sha256Hex(raw) {
   return crypto.createHash("sha256").update(raw).digest("hex");
+}
+function getEnvKeyHashes() {
+  const raw = process.env.RIA_API_KEYS || "";
+  return raw.split(",").map((s) => s.trim()).filter(Boolean).map((entry) => /^[a-f0-9]{64}$/i.test(entry) ? entry.toLowerCase() : sha256Hex(entry));
+}
+function matchesHashTimingSafe(candidateHex, targetHex) {
+  const a = Buffer.from(candidateHex, "hex");
+  const b = Buffer.from(targetHex, "hex");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+function getFirebaseRestConfig() {
+  try {
+    const cfgPath = path.resolve(process.cwd(), "firebase-applet-config.json");
+    if (fs.existsSync(cfgPath)) {
+      const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+      if (cfg.projectId && cfg.firestoreDatabaseId) {
+        return { projectId: cfg.projectId, databaseId: cfg.firestoreDatabaseId };
+      }
+    }
+  } catch {
+  }
+  return {
+    projectId: process.env.FIREBASE_PROJECT_ID || "gen-lang-client-0543446963",
+    databaseId: process.env.FIREBASE_DATABASE_ID || "ai-studio-78d70e61-5b49-4c50-9997-f8fd5dbf4409"
+  };
+}
+async function verifyApiKeyInFirestore(keyHash) {
+  if (!/^[a-f0-9]{64}$/.test(keyHash)) return null;
+  try {
+    const { projectId, databaseId } = getFirebaseRestConfig();
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/apiKeyLookup/${keyHash}`;
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    const data = await res.json();
+    const f = data.fields;
+    if (!f) return null;
+    const num = (k, fallback) => {
+      const v = f[k];
+      if (!v) return fallback;
+      if (typeof v.doubleValue === "number") return v.doubleValue;
+      if (v.integerValue !== void 0) return Number(v.integerValue) || fallback;
+      return fallback;
+    };
+    return {
+      keyHash,
+      keyPrefix: f.keyPrefix?.stringValue || "ria_live_",
+      ownerId: f.ownerId?.stringValue || "user",
+      rpmLimit: Math.max(1, num("rpmLimit", 60)),
+      tpmLimit: Math.max(100, num("tpmLimit", 12e4)),
+      dailyTokenLimit: Math.max(1e3, num("dailyTokenLimit", 1e6)),
+      status: f.status?.stringValue === "revoked" ? "revoked" : "active",
+      requestTimestamps: [],
+      tokenBuckets: []
+    };
+  } catch {
+    return null;
+  }
 }
 function checkAndConsumeRateLimit(entry, estimatedPromptTokens) {
   const now = Date.now();
@@ -788,6 +888,7 @@ app.post("/api/keys/register", (req, res) => {
     requestTimestamps: existing?.requestTimestamps ?? [],
     tokenBuckets: existing?.tokenBuckets ?? []
   });
+  savePersistedKeys();
   res.json({ ok: true });
 });
 app.delete("/api/keys/:keyHash", (req, res) => {
@@ -799,10 +900,37 @@ app.delete("/api/keys/:keyHash", (req, res) => {
   const existing = apiKeyRegistry.get(keyHash);
   if (existing) {
     existing.status = "revoked";
+    savePersistedKeys();
   }
   res.json({ ok: true });
 });
 var serverBrain = null;
+var serverPictures = [];
+function serverSanitizeSvg(raw) {
+  return raw.replace(/<script[\s\S]*?<\/script>/gi, "").replace(/<foreignObject[\s\S]*?<\/foreignObject>/gi, "").replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "").replace(/javascript:/gi, "").trim();
+}
+function serverMatchPicture(prompt) {
+  if (serverPictures.length === 0) return null;
+  const stop = /* @__PURE__ */ new Set(["draw", "create", "generate", "make", "render", "show", "me", "an", "a", "the", "image", "visual", "svg", "diagram", "illustration", "picture", "art", "of"]);
+  const norm = (s) => s.toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter(Boolean);
+  const qTokens = norm(prompt).filter((t) => !stop.has(t));
+  if (qTokens.length === 0) return null;
+  const qSet = new Set(qTokens);
+  let best = null;
+  for (const pic of serverPictures) {
+    const dTokens = norm(`${pic.title} ${pic.tags} ${pic.description}`);
+    if (dTokens.length === 0) continue;
+    const dSet = new Set(dTokens);
+    let hits = 0;
+    qSet.forEach((t) => {
+      if (dSet.has(t) || dTokens.some((dt) => dt.length >= 3 && (dt.includes(t) || t.includes(dt)))) hits++;
+    });
+    const bonus = prompt.toLowerCase().includes(pic.title.toLowerCase()) && pic.title.length >= 3 ? 0.35 : 0;
+    const score = hits / Math.max(1, qSet.size) + bonus;
+    if (score >= 0.45 && (!best || score > best.score)) best = { pic, score };
+  }
+  return best ? best.pic : null;
+}
 function scoreLocalTokens(query, doc) {
   const norm = (s) => s.toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter(Boolean);
   const qSet = new Set(norm(query));
@@ -831,11 +959,28 @@ app.post("/api/brain/sync", (req, res) => {
   };
   res.json({ ok: true, version: serverBrain.version, knowledgeCount: serverBrain.knowledge.length });
 });
+app.post("/api/brain/pictures-sync", (req, res) => {
+  const body = req.body;
+  if (!body || !Array.isArray(body.pictures)) {
+    res.status(400).json({ error: "Invalid pictures sync payload." });
+    return;
+  }
+  serverPictures = body.pictures.slice(0, 100).map((p, idx) => ({
+    id: String(p.id || `pic_${idx}`).slice(0, 128),
+    title: String(p.title || "Untitled").slice(0, 120),
+    tags: String(p.tags || "").slice(0, 500),
+    svg: serverSanitizeSvg(String(p.svg || "")).slice(0, 25e4),
+    css: String(p.css || "").slice(0, 35e4),
+    description: String(p.description || "").slice(0, 400)
+  })).filter((p) => p.svg.includes("<svg"));
+  res.json({ ok: true, count: serverPictures.length });
+});
 app.get("/api/brain/status", (_req, res) => {
   res.json({
     deployed: Boolean(serverBrain),
     version: serverBrain?.version || null,
-    knowledgeCount: serverBrain?.knowledge.length || 0
+    knowledgeCount: serverBrain?.knowledge.length || 0,
+    pictureCount: serverPictures.length
   });
 });
 function serverSafeEvalArithmetic(expr) {
@@ -960,31 +1105,47 @@ ${notes.join("\n")}`);
       return;
     }
   }
+  let visualSvg;
+  if (/(draw|create|generate|make|render|show)\s+(an?\s+)?(image|visual|svg|diagram|illustration|picture|art)/i.test(message)) {
+    const matched = serverMatchPicture(message);
+    if (matched) {
+      visualSvg = {
+        title: matched.title,
+        svg: matched.svg,
+        description: matched.description || `Matched trained picture (${matched.tags || matched.title}).`,
+        css: matched.css || void 0
+      };
+      thoughts.push(`Matched trained picture "${matched.title}" from Cloud Brain picture collection.`);
+      parts.push(`Here is the trained visual **${matched.title}**. Download it as SVG, PNG, or copy its CSS below.`);
+    }
+  }
   const contextualQuery = buildContextualQuery(message, chatHistory);
   if (contextualQuery !== message) {
     thoughts.push("Expanded short follow-up using recent conversation turns.");
   }
   const bestMem = memories.map((m) => ({ m, score: scoreLocalTokens(contextualQuery, `${m.title} ${m.content}`) })).sort((a, b) => b.score - a.score)[0];
   const bestKnow = serverBrain ? serverBrain.knowledge.map((k) => ({ k, score: scoreLocalTokens(contextualQuery, `${k.prompt} ${k.intent} ${k.response.slice(0, 200)}`) })).sort((a, b) => b.score - a.score)[0] : void 0;
-  if (bestMem && bestMem.score >= 0.28 && (!bestKnow || bestMem.score >= bestKnow.score)) {
-    thoughts.push(`Matched user memory "${bestMem.m.title}" (score ${bestMem.score.toFixed(2)}).`);
-    parts.push(`${bestMem.m.content}
+  if (!visualSvg) {
+    if (bestMem && bestMem.score >= 0.28 && (!bestKnow || bestMem.score >= bestKnow.score)) {
+      thoughts.push(`Matched user memory "${bestMem.m.title}" (score ${bestMem.score.toFixed(2)}).`);
+      parts.push(`${bestMem.m.content}
 
 *Retrieved from your memory (${bestMem.m.title}).*`);
-  } else if (bestKnow && bestKnow.score >= 0.16) {
-    thoughts.push(`Matched cloud brain "${bestKnow.k.intent}" (score ${bestKnow.score.toFixed(2)}).`);
-    parts.push(bestKnow.k.response);
-  } else if (parts.length === 0) {
-    if (!serverBrain || serverBrain.knowledge.length === 0) {
-      parts.push(
-        `I'm running on **ria Cloud Brain** (keeping your browser lightweight with zero model download). I can remember facts you share in this chat\u2014try telling me *"I am in the kitchen"* and then ask *"where am I?"*.
+    } else if (bestKnow && bestKnow.score >= 0.16) {
+      thoughts.push(`Matched cloud brain "${bestKnow.k.intent}" (score ${bestKnow.score.toFixed(2)}).`);
+      parts.push(bestKnow.k.response);
+    } else if (parts.length === 0) {
+      if (!serverBrain || serverBrain.knowledge.length === 0) {
+        parts.push(
+          `I'm running on **ria Cloud Brain** (keeping your browser lightweight with zero model download). I can remember facts you share in this chat\u2014try telling me *"I am in the kitchen"* and then ask *"where am I?"*.
 
 No trained checkpoint has been synced to the cloud server yet. Admin can deploy a checkpoint in **Brain & Training**, or download a model in **Source & Offline**.`
-      );
-    } else {
-      parts.push(
-        `I have not been trained directly on "${message.slice(0, 80)}" yet. Click **Suggest for training** below to send this to the Admin **Learning Queue**, or keep chatting\u2014I track facts across turns inside each conversation.`
-      );
+        );
+      } else {
+        parts.push(
+          `I have not been trained directly on "${message.slice(0, 80)}" yet. Click **Thumbs Up / Down** below to send feedback to the Admin **Learning Queue**, or keep chatting\u2014I track facts across turns inside each conversation.`
+        );
+      }
     }
   }
   const text = parts.join("\n\n");
@@ -996,21 +1157,120 @@ No trained checkpoint has been synced to the cloud server yet. Admin can deploy 
     model: modelName,
     thinkingSummary: thoughts.join("\n"),
     generatedFiles: [],
+    visualSvg,
     tokens: { input, output, thinking, total: input + output + thinking },
     latencyMs: Math.max(1, Date.now() - startedAt)
   });
 });
+app.use("/api/v1", (req, res, next) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  if (req.method === "OPTIONS") {
+    res.status(204).end();
+    return;
+  }
+  next();
+});
+function getAvailableV1Models() {
+  const created = Math.floor(Date.now() / 1e3);
+  const models = [
+    { id: "ria-core", object: "model", created, owned_by: "ria" },
+    { id: "ria-1-fast", object: "model", created, owned_by: "ria" },
+    { id: "ria-1-lite", object: "model", created, owned_by: "ria" }
+  ];
+  if (serverBrain?.version) {
+    models.push({ id: `ria-core-v${serverBrain.version}`, object: "model", created, owned_by: "ria" });
+  }
+  return models;
+}
+app.get("/api/v1/models", (_req, res) => {
+  res.json({
+    object: "list",
+    data: getAvailableV1Models()
+  });
+});
+app.get("/api/v1/models/:model", (req, res) => {
+  const requested = String(req.params.model || "");
+  const found = getAvailableV1Models().find((m) => m.id === requested);
+  if (!found) {
+    res.status(404).json({ error: { message: `Model "${requested}" not found.`, type: "invalid_request_error" } });
+    return;
+  }
+  res.json(found);
+});
+var V1ContentPartSchema = z.union([
+  z.string(),
+  z.array(
+    z.object({
+      type: z.string(),
+      text: z.string().optional()
+    })
+  )
+]);
 var V1ChatSchema = z.object({
   model: z.string().default("ria-core"),
   messages: z.array(
     z.object({
-      role: z.enum(["system", "user", "assistant"]),
-      content: z.string().max(32e3)
+      role: z.enum(["system", "user", "assistant", "developer", "tool"]),
+      content: V1ContentPartSchema.nullable().optional()
     })
-  ).min(1).max(30),
+  ).min(1).max(60),
+  stream: z.boolean().optional(),
   thinking_level: z.enum(["minimal", "low", "medium", "high"]).optional(),
   web_search: z.boolean().optional()
-});
+}).passthrough();
+function extractMessageText(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content.filter((p) => p && typeof p.text === "string").map((p) => p.text).join("\n");
+  }
+  return "";
+}
+function sendOpenAiCompletion(res, opts) {
+  const created = Math.floor(Date.now() / 1e3);
+  if (opts.stream) {
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    const chunk1 = {
+      id: opts.id,
+      object: "chat.completion.chunk",
+      created,
+      model: opts.model,
+      choices: [{ index: 0, delta: { role: "assistant", content: opts.content }, finish_reason: null }]
+    };
+    const chunk2 = {
+      id: opts.id,
+      object: "chat.completion.chunk",
+      created,
+      model: opts.model,
+      choices: [{ index: 0, delta: {}, finish_reason: "stop" }]
+    };
+    res.write(`data: ${JSON.stringify(chunk1)}
+
+`);
+    res.write(`data: ${JSON.stringify(chunk2)}
+
+`);
+    res.write("data: [DONE]\n\n");
+    res.end();
+    return;
+  }
+  res.json({
+    id: opts.id,
+    object: "chat.completion",
+    created,
+    model: opts.model,
+    choices: [{ index: 0, message: { role: "assistant", content: opts.content }, finish_reason: "stop" }],
+    usage: {
+      prompt_tokens: opts.promptTokens,
+      completion_tokens: opts.outputTokens,
+      total_tokens: opts.promptTokens + opts.outputTokens
+    },
+    ria_meta: opts.riaMeta
+  });
+}
 app.post("/api/v1/chat/completions", async (req, res) => {
   const authHeader = req.headers.authorization || "";
   if (!authHeader.startsWith("Bearer ria_live_")) {
@@ -1019,9 +1279,34 @@ app.post("/api/v1/chat/completions", async (req, res) => {
   }
   const rawKey = authHeader.slice("Bearer ".length).trim();
   const keyHash = sha256Hex(rawKey);
-  const reg = apiKeyRegistry.get(keyHash);
+  let reg = apiKeyRegistry.get(keyHash);
+  const firestoreLookup = await verifyApiKeyInFirestore(keyHash);
+  if (firestoreLookup) {
+    reg = {
+      ...firestoreLookup,
+      requestTimestamps: reg?.requestTimestamps ?? [],
+      tokenBuckets: reg?.tokenBuckets ?? []
+    };
+    apiKeyRegistry.set(keyHash, reg);
+  } else if (!reg) {
+    const envMatch = getEnvKeyHashes().some((h) => matchesHashTimingSafe(keyHash, h));
+    if (envMatch) {
+      reg = {
+        keyHash,
+        keyPrefix: rawKey.slice(0, 16),
+        ownerId: "env",
+        rpmLimit: 120,
+        tpmLimit: 24e4,
+        dailyTokenLimit: 1e7,
+        status: "active",
+        requestTimestamps: [],
+        tokenBuckets: []
+      };
+      apiKeyRegistry.set(keyHash, reg);
+    }
+  }
   if (!reg) {
-    res.status(401).json({ error: { message: "API key not registered or session restarted. Re-sync keys from the API Keys tab.", type: "auth_error" } });
+    res.status(401).json({ error: { message: "Invalid or unrecognized API key. Generate a key in ria under API & Sandbox and try again.", type: "auth_error" } });
     return;
   }
   if (reg.status !== "active") {
@@ -1033,7 +1318,11 @@ app.post("/api/v1/chat/completions", async (req, res) => {
     res.status(400).json({ error: { message: "Invalid request body.", type: "invalid_request_error" } });
     return;
   }
-  const promptText = parsed.data.messages.map((m) => m.content).join("\n");
+  const normalizedMessages = parsed.data.messages.map((m) => ({
+    role: m.role === "developer" ? "system" : m.role === "tool" ? "user" : m.role,
+    content: extractMessageText(m.content)
+  }));
+  const promptText = normalizedMessages.map((m) => m.content).join("\n");
   const estPrompt = estimateTokens(promptText);
   const rateCheck = checkAndConsumeRateLimit(reg, estPrompt);
   if (!rateCheck.allowed) {
@@ -1044,17 +1333,18 @@ app.post("/api/v1/chat/completions", async (req, res) => {
     return;
   }
   const startedAt = Date.now();
-  if (parsed.data.model === "ria-core" || parsed.data.model.startsWith("ria-core")) {
-    const msgs = parsed.data.messages;
-    const lastUserIdx = [...msgs].map((m) => m.role).lastIndexOf("user");
-    const lastUser = lastUserIdx >= 0 ? msgs[lastUserIdx].content : "";
-    const historyTurns = msgs.slice(0, Math.max(0, lastUserIdx)).filter((m) => m.role !== "system");
+  const reqId = `chatcmpl_${crypto.randomBytes(8).toString("hex")}`;
+  const modelName = parsed.data.model || "ria-core";
+  if (modelName === "ria-core" || modelName.startsWith("ria-core")) {
+    const lastUserIdx = [...normalizedMessages].map((m) => m.role).lastIndexOf("user");
+    const lastUser = lastUserIdx >= 0 ? normalizedMessages[lastUserIdx].content : "";
+    const historyTurns = normalizedMessages.slice(0, Math.max(0, lastUserIdx)).filter((m) => m.role !== "system");
     const multiTurn = resolveMultiTurnResponse(lastUser, historyTurns);
     let content = "";
     if (multiTurn) {
       content = multiTurn.reply;
     } else if (!serverBrain || serverBrain.knowledge.length === 0) {
-      content = "ria-core has not been trained and deployed yet. Open Brain & Training as Admin to deploy model weights to Firestore.";
+      content = "Hello from ria-core! Train and deploy a checkpoint in Brain & Training to unlock custom knowledge.";
     } else {
       const contextual = buildContextualQuery(lastUser, historyTurns);
       const scored = serverBrain.knowledge.map((k) => ({ k, score: scoreLocalTokens(contextual, `${k.prompt} ${k.intent} ${k.response.slice(0, 180)}`) })).sort((a, b) => b.score - a.score);
@@ -1065,16 +1355,15 @@ app.post("/api/v1/chat/completions", async (req, res) => {
       }
     }
     const outputTokens = estimateTokens(content);
-    const totalTokens = estPrompt + outputTokens;
     const costUsd = Number((estPrompt / 1e6 * 0.08 + outputTokens / 1e6 * 0.16).toFixed(6));
-    res.json({
-      id: `chatcmpl_${crypto.randomBytes(8).toString("hex")}`,
-      object: "chat.completion",
-      created: Math.floor(Date.now() / 1e3),
-      model: serverBrain ? `ria-core-v${serverBrain.version}` : "ria-core-untrained",
-      choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
-      usage: { prompt_tokens: estPrompt, completion_tokens: outputTokens, total_tokens: totalTokens },
-      ria_meta: {
+    sendOpenAiCompletion(res, {
+      id: reqId,
+      model: modelName,
+      content,
+      stream: parsed.data.stream,
+      promptTokens: estPrompt,
+      outputTokens,
+      riaMeta: {
         key_prefix: reg.keyPrefix,
         upstream_model: serverBrain ? `ria-core-v${serverBrain.version}` : "ria-core-untrained",
         latency_ms: Math.max(1, Date.now() - startedAt),
@@ -1088,12 +1377,12 @@ app.post("/api/v1/chat/completions", async (req, res) => {
     res.status(503).json({ error: { message: `Optional external web model requires GEMINI_API_KEY. Use model "ria-core" for ria's own brain.`, type: "server_error" } });
     return;
   }
-  const upstreamModel = parsed.data.model === "ria-1-lite" ? "gemini-3.5-flash-lite" : "gemini-helium";
-  const systemMsg = parsed.data.messages.find((m) => m.role === "system")?.content;
-  const nonSystem = parsed.data.messages.filter((m) => m.role !== "system");
+  const upstreamModel = modelName === "ria-1-lite" ? "gemini-3.5-flash-lite" : "gemini-helium";
+  const systemMsg = normalizedMessages.find((m) => m.role === "system")?.content;
+  const nonSystem = normalizedMessages.filter((m) => m.role !== "system");
   const inputSteps = nonSystem.map((m) => ({
     type: m.role === "user" ? "user_input" : "model_output",
-    content: [{ type: "text", text: m.content }]
+    content: [{ type: "text", text: m.content || " " }]
   }));
   try {
     const payload = {
@@ -1112,26 +1401,15 @@ app.post("/api/v1/chat/completions", async (req, res) => {
     const content = interaction.output_text || "";
     const latencyMs = Date.now() - startedAt;
     const outputTokens = estimateTokens(content);
-    const totalTokens = estPrompt + outputTokens;
     const costUsd = calcCost(upstreamModel, estPrompt, outputTokens, 0);
-    res.json({
-      id: `chatcmpl_${crypto.randomBytes(8).toString("hex")}`,
-      object: "chat.completion",
-      created: Math.floor(Date.now() / 1e3),
-      model: parsed.data.model,
-      choices: [
-        {
-          index: 0,
-          message: { role: "assistant", content },
-          finish_reason: "stop"
-        }
-      ],
-      usage: {
-        prompt_tokens: estPrompt,
-        completion_tokens: outputTokens,
-        total_tokens: totalTokens
-      },
-      ria_meta: {
+    sendOpenAiCompletion(res, {
+      id: reqId,
+      model: modelName,
+      content,
+      stream: parsed.data.stream,
+      promptTokens: estPrompt,
+      outputTokens,
+      riaMeta: {
         key_prefix: reg.keyPrefix,
         upstream_model: upstreamModel,
         latency_ms: latencyMs,

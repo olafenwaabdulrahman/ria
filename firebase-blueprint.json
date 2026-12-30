@@ -225,6 +225,22 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "title", "tags", "svg", "css", "description", "isPublic", "createdAt", "updatedAt"]
+    },
+    "ApiKeyLookup": {
+      "title": "ApiKeyLookup",
+      "description": "SHA-256 keyed lookup record (non-listable, zero PII) so Netlify/serverless functions validate generated API keys automatically.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "keyPrefix": { "type": "string", "maxLength": 24 },
+        "rpmLimit": { "type": "number" },
+        "tpmLimit": { "type": "number" },
+        "dailyTokenLimit": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "revoked"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "keyPrefix", "rpmLimit", "tpmLimit", "dailyTokenLimit", "status", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -279,6 +295,10 @@
     "/riaPictureTraining/{picId}": {
       "schema": { "$ref": "#/entities/RiaPictureSample" },
       "description": "Dedicated picture and SVG training collection separate from model weight shards."
+    },
+    "/apiKeyLookup/{keyHash}": {
+      "schema": { "$ref": "#/entities/ApiKeyLookup" },
+      "description": "Non-listable SHA-256 capability lookup for automatic serverless API key validation and revocation."
     }
   }
 }
