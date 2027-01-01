@@ -1,11 +1,47 @@
-import { Download, HardDrive, KeyRound, ShieldCheck } from 'lucide-react';
+import { useRef, useState } from 'react';
+import { ChevronLeft, ChevronRight, Download, HardDrive, KeyRound, ShieldCheck } from 'lucide-react';
 
 interface SignedOutScreenProps {
   onOpenAuth: (mode: 'signin' | 'signup') => void;
   onContinueOffline: () => void;
 }
 
+const SHOWCASE_SLIDES: Array<{
+  title: string;
+  caption: string;
+  image?: string;
+  alt: string;
+}> = [
+  {
+    title: 'ria Workspace',
+    caption: 'Model screenshot slot 1 — ready for your cropped preview',
+    image: '/src/assets/images/ria_hero_card_1798669365983.jpg',
+    alt: 'Frosted optical glass layers representing ria neural architecture',
+  },
+  {
+    title: 'Streaming Chat & Files',
+    caption: 'Live HTML preview, .pdf, .doc, .txt, .css, .js, .svg & .png exports',
+    alt: 'ria streaming chat and file workflow preview',
+  },
+  {
+    title: 'Training Platform & Eval',
+    caption: '128×48 Adam MLP, Code lessons, Dictionary & accuracy scorecard',
+    alt: 'ria training platform preview',
+  },
+];
+
 export function SignedOutScreen({ onOpenAuth, onContinueOffline }: SignedOutScreenProps) {
+  const carouselRef = useRef<HTMLDivElement | null>(null);
+  const [activeSlide, setActiveSlide] = useState(0);
+
+  const scrollToSlide = (idx: number) => {
+    const clamped = Math.max(0, Math.min(SHOWCASE_SLIDES.length - 1, idx));
+    const el = carouselRef.current;
+    if (!el) return;
+    el.scrollTo({ left: clamped * el.clientWidth, behavior: 'smooth' });
+    setActiveSlide(clamped);
+  };
+
   return (
     <div className="min-h-screen bg-[#F7F8FA] dark:bg-[#0B0F17] flex flex-col">
       <header className="h-16 px-6 md:px-10 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4 bg-white dark:bg-[#0F1623]">
@@ -96,13 +132,80 @@ export function SignedOutScreen({ onOpenAuth, onContinueOffline }: SignedOutScre
             </p>
           </div>
 
-          <div className="lg:col-span-6 rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-200 dark:bg-slate-900 min-h-[280px]">
-            <img
-              src="/src/assets/images/ria_hero_card_1798669365983.jpg"
-              alt="Frosted optical glass layers and dark brushed aluminum representing ria neural architecture"
-              referrerPolicy="no-referrer"
-              className="w-full h-full object-cover"
-            />
+          <div className="lg:col-span-6 flex flex-col gap-3">
+            <div className="relative rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-900 min-h-[280px] flex-1">
+              <div
+                ref={carouselRef}
+                onScroll={(e) => {
+                  const el = e.currentTarget;
+                  if (el.clientWidth > 0) {
+                    const nextIdx = Math.round(el.scrollLeft / el.clientWidth);
+                    if (nextIdx !== activeSlide) setActiveSlide(nextIdx);
+                  }
+                }}
+                className="flex w-full h-full overflow-x-auto snap-x snap-mandatory scroll-smooth [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+              >
+                {SHOWCASE_SLIDES.map((slide) => (
+                  <div
+                    key={slide.title}
+                    className="w-full shrink-0 snap-center relative min-h-[280px] flex flex-col justify-end"
+                  >
+                    {slide.image ? (
+                      <img
+                        src={slide.image}
+                        alt={slide.alt}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover absolute inset-0"
+                      />
+                    ) : (
+                      <div className="absolute inset-0 bg-gradient-to-br from-slate-900 via-blue-950 to-slate-900 flex flex-col items-center justify-center p-8 text-center">
+                        <div className="font-display text-lg font-semibold text-white">{slide.title}</div>
+                        <p className="text-xs text-slate-300 mt-1.5 max-w-xs">{slide.caption}</p>
+                      </div>
+                    )}
+                    <div className="relative z-10 px-4 py-3 bg-gradient-to-t from-slate-950/85 via-slate-950/45 to-transparent text-white">
+                      <div className="text-xs font-semibold">{slide.title}</div>
+                      <div className="text-[11px] text-slate-200/90">{slide.caption}</div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                aria-label="Previous screenshot"
+                onClick={() => scrollToSlide(activeSlide - 1)}
+                disabled={activeSlide === 0}
+                className="absolute left-2.5 top-1/2 -translate-y-1/2 z-20 w-8 h-8 rounded-full bg-slate-950/65 hover:bg-slate-950/85 text-white flex items-center justify-center disabled:opacity-30 transition-opacity"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                aria-label="Next screenshot"
+                onClick={() => scrollToSlide(activeSlide + 1)}
+                disabled={activeSlide === SHOWCASE_SLIDES.length - 1}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 z-20 w-8 h-8 rounded-full bg-slate-950/65 hover:bg-slate-950/85 text-white flex items-center justify-center disabled:opacity-30 transition-opacity"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex items-center justify-center gap-2">
+              {SHOWCASE_SLIDES.map((s, idx) => (
+                <button
+                  key={s.title}
+                  type="button"
+                  aria-label={`View slide ${idx + 1}: ${s.title}`}
+                  onClick={() => scrollToSlide(idx)}
+                  className={`h-1.5 rounded-full transition-all ${
+                    activeSlide === idx
+                      ? 'w-6 bg-blue-600 dark:bg-blue-400'
+                      : 'w-2 bg-slate-300 dark:bg-slate-700 hover:bg-slate-400'
+                  }`}
+                />
+              ))}
+            </div>
           </div>
         </section>
 

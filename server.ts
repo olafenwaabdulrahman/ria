@@ -12,6 +12,7 @@ import {
 } from './src/lib/riaContext.ts';
 import { analyzeFileContent, type ImageAnalysis } from './src/lib/riaMultimodal.ts';
 import {
+  editAttachedFile,
   synthesizeCreativeFile,
   synthesizeCreativeSvg,
   synthesizeIntelligentResponse,
@@ -550,6 +551,7 @@ app.get('/api/health', (_req: Request, res: Response) => {
     lastConsolidationAt: consolidationState.lastRunAt ? new Date(consolidationState.lastRunAt).toISOString() : null,
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
     paystackConfigured: Boolean(process.env.PAYSTACK_SECRET_KEY),
+    paystackPublicKey: process.env.PAYSTACK_PUBLIC_KEY || 'pk_live_744b0fe25fa9ba815187b596d19376cba7a9d3f0',
     timestamp: new Date().toISOString(),
   });
 });
@@ -1830,8 +1832,29 @@ app.post('/api/brain/chat', async (req: Request, res: Response) => {
     parts.push(`### File & Image Understanding\n${notes.join('\n')}`);
   }
 
-  // 3. Creative file generation
-  if (understanding.intentType === 'file_gen') {
+  // 3. Edit attached files OR create new tailored files
+  for (const a of attachments) {
+    if (a.textContent) {
+      const edited = editAttachedFile(
+        message,
+        { name: a.name, mimeType: a.mimeType, content: a.textContent },
+        serverBrain
+      );
+      if (edited) {
+        generatedFiles.push({
+          id: `file_${Date.now()}_${generatedFiles.length}`,
+          name: edited.name,
+          mimeType: edited.mimeType,
+          content: edited.content,
+          createdAt: Date.now(),
+        });
+        parts.push(`${edited.summary} Use the download or preview button below.`);
+        thoughts.push(`Edited attached file "${a.name}" -> "${edited.name}".`);
+        break;
+      }
+    }
+  }
+  if (generatedFiles.length === 0 && understanding.intentType === 'file_gen') {
     const created = synthesizeCreativeFile(message, serverBrain);
     generatedFiles.push({
       id: `file_${Date.now()}`,
@@ -1840,7 +1863,7 @@ app.post('/api/brain/chat', async (req: Request, res: Response) => {
       content: created.content,
       createdAt: Date.now(),
     });
-    parts.push(`Created **${created.name}** tailored to your prompt. Use the download button below.`);
+    parts.push(`Created **${created.name}** tailored to your prompt. Use the download or preview button below.`);
     thoughts.push(`Synthesized downloadable file "${created.name}".`);
   }
 
@@ -2324,6 +2347,12 @@ const PaystackInitSchema = z.object({
 });
 
 app.post('/api/paystack/initialize', async (req: Request, res: Response) => {
+  const authed = await verifyFirebaseIdToken(req);
+  if (!authed) {
+    res.status(401).json({ error: 'Please sign in before starting Paystack checkout.' });
+    return;
+  }
+
   const parsed = PaystackInitSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid Paystack checkout payload.' });
@@ -2332,16 +2361,26 @@ app.post('/api/paystack/initialize', async (req: Request, res: Response) => {
 
   const reference = parsed.data.reference || `ria_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
   const secretKey = process.env.PAYSTACK_SECRET_KEY;
+  const publicKey = process.env.PAYSTACK_PUBLIC_KEY || 'pk_live_744b0fe25fa9ba815187b596d19376cba7a9d3f0';
 
   if (!secretKey) {
     res.json({
       configured: false,
+      publicKey,
       reference,
       amountNgn: parsed.data.amountNgn,
       message: 'PAYSTACK_SECRET_KEY is not configured in server secrets. Transaction recorded as pending checkout.',
     });
     return;
   }
+
+  const originHeader = String(req.headers.origin || '').trim();
+  const safeCallback =
+    /^https?:\/\//i.test(originHeader) && originHeader.length <= 200
+      ? `${originHeader.replace(/\/$/, '')}/`
+      : process.env.APP_URL
+        ? `${process.env.APP_URL.replace(/\/$/, '')}/`
+        : undefined;
 
   try {
     const response = await fetch('https://api.paystack.co/transaction/initialize', {
@@ -2352,11 +2391,13 @@ app.post('/api/paystack/initialize', async (req: Request, res: Response) => {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        email: parsed.data.email,
+        email: authed.email || parsed.data.email,
         amount: Math.round(parsed.data.amountNgn * 100), // Paystack expects kobo
         currency: 'NGN',
         reference,
+        ...(safeCallback ? { callback_url: safeCallback } : {}),
         metadata: {
+          uid: authed.uid,
           planId: parsed.data.planId,
           tokensCredited: parsed.data.tokensCredited,
         },
@@ -2373,6 +2414,7 @@ app.post('/api/paystack/initialize', async (req: Request, res: Response) => {
     }
     res.json({
       configured: true,
+      publicKey,
       reference: data.data?.reference || reference,
       authorization_url: data.data?.authorization_url,
       access_code: data.data?.access_code,
@@ -2383,6 +2425,12 @@ app.post('/api/paystack/initialize', async (req: Request, res: Response) => {
 });
 
 app.get('/api/paystack/verify/:reference', async (req: Request, res: Response) => {
+  const authed = await verifyFirebaseIdToken(req);
+  if (!authed) {
+    res.status(401).json({ error: 'Please sign in before verifying a payment.' });
+    return;
+  }
+
   const reference = String(req.params.reference || '');
   if (!/^[a-zA-Z0-9_-]{6,100}$/.test(reference)) {
     res.status(400).json({ error: 'Invalid transaction reference.' });
@@ -2405,15 +2453,29 @@ app.get('/api/paystack/verify/:reference', async (req: Request, res: Response) =
     });
     const data = (await response.json()) as {
       status?: boolean;
-      data?: { status?: string; channel?: string; amount?: number; reference?: string };
+      data?: {
+        status?: string;
+        channel?: string;
+        amount?: number;
+        currency?: string;
+        reference?: string;
+        metadata?: { uid?: string; planId?: string; tokensCredited?: number };
+      };
     };
-    const txStatus = data.data?.status;
+    const txData = data.data;
+    if (txData?.metadata?.uid && txData.metadata.uid !== authed.uid) {
+      res.status(403).json({ error: 'This transaction belongs to a different account.' });
+      return;
+    }
+    const txStatus = txData?.status;
+    const isVerified = txStatus === 'success' && (!txData?.currency || txData.currency === 'NGN');
     res.json({
       configured: true,
-      verified: txStatus === 'success',
-      status: txStatus === 'success' ? 'success' : txStatus === 'failed' ? 'failed' : 'pending',
-      channel: data.data?.channel || 'card',
-      amountNgn: (data.data?.amount || 0) / 100,
+      verified: isVerified,
+      status: isVerified ? 'success' : txStatus === 'failed' ? 'failed' : 'pending',
+      channel: txData?.channel || 'card',
+      amountNgn: (txData?.amount || 0) / 100,
+      currency: txData?.currency || 'NGN',
     });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Paystack verification failed.' });

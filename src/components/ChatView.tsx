@@ -13,6 +13,7 @@ import {
   Globe,
   Image as ImageIcon,
   Loader2,
+  LogOut,
   MessageSquare,
   Mic,
   MicOff,
@@ -52,6 +53,7 @@ import {
 } from '../lib/riaBrain';
 import { estimateTokenCount } from '../lib/plans';
 import { triggerDownload } from '../lib/sourceExporter';
+import { generatedFileToBlob, isEditableTextFile } from '../lib/fileExports';
 import { generateSafeId } from '../lib/firebase';
 import { analyzeImageInBrowser } from '../lib/riaMultimodal';
 
@@ -158,6 +160,7 @@ interface ChatViewProps {
   onGoToDownloads: () => void;
   isGuest?: boolean;
   onSignIn?: () => void;
+  onLogout?: () => void;
   onModeChange: (m: RuntimeMode) => void;
   onSelectConversation: (id: string) => void;
   onNewConversation: () => void;
@@ -360,6 +363,7 @@ export function ChatView({
   onGoToDownloads,
   isGuest = false,
   onSignIn,
+  onLogout,
   onModeChange,
   onSelectConversation,
   onNewConversation,
@@ -409,6 +413,7 @@ export function ChatView({
   const [submittingFeedback, setSubmittingFeedback] = useState(false);
   const [chatSearch, setChatSearch] = useState('');
   const [previewFileId, setPreviewFileId] = useState<string | null>(null);
+  const [editingFile, setEditingFile] = useState<{ id: string; name: string; mimeType: string; content: string } | null>(null);
   const [wakingStatus, setWakingStatus] = useState<string | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const [streamingDraft, setStreamingDraft] = useState<{
@@ -594,10 +599,12 @@ export function ChatView({
       const mime = file.type || 'application/octet-stream';
       const isImage = mime.startsWith('image/');
       const isAudio = mime.startsWith('audio/');
-      const isPdf = mime === 'application/pdf';
+      const isPdf = mime === 'application/pdf' || /\.pdf$/i.test(file.name);
+      const isDoc = mime === 'application/msword' || /\.doc$/i.test(file.name);
       const isText =
         mime.startsWith('text/') ||
-        /\.(md|csv|json|js|ts|tsx|jsx|py|html|css|sql|xml|yaml|yml|txt|log)$/i.test(file.name);
+        isDoc ||
+        /\.(md|csv|json|js|ts|tsx|jsx|py|html|htm|css|sql|xml|yaml|yml|txt|log)$/i.test(file.name);
 
       const dataUrl = await new Promise<string>((resolve) => {
         const reader = new FileReader();
@@ -1593,6 +1600,22 @@ export function ChatView({
                       </button>
                     </div>
                   </div>
+
+                  {onLogout && (
+                    <div className="border-t border-slate-100 dark:border-slate-800 pt-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowHeaderMenu(false);
+                          onLogout();
+                        }}
+                        className="w-full h-8 px-2.5 flex items-center justify-center gap-1.5 text-xs font-medium text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-900/60 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg transition-colors whitespace-nowrap"
+                      >
+                        <LogOut className="w-3.5 h-3.5" />
+                        {isGuest ? 'Exit guest mode' : 'Log out'}
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -1896,12 +1919,14 @@ export function ChatView({
                             {msg.generatedFiles.map((file) => {
                               const previewKind = getPreviewKindFromFilename(file.name, file.mimeType);
                               const isOpen = previewFileId === file.id;
+                              const isEditing = editingFile?.id === file.id;
+                              const canEdit = isEditableTextFile(file.name, file.mimeType);
                               return (
-                                <div key={file.id} className="inline-flex items-center gap-1">
+                                <div key={file.id} className="inline-flex flex-wrap items-center gap-1">
                                   <button
                                     type="button"
-                                    onClick={() => {
-                                      const blob = new Blob([file.content], { type: file.mimeType });
+                                    onClick={async () => {
+                                      const blob = await generatedFileToBlob(file);
                                       triggerDownload(blob, file.name);
                                     }}
                                     className="inline-flex items-center gap-2 px-3 py-2 text-xs font-medium bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 hover:border-blue-500 rounded-lg text-slate-800 dark:text-slate-200 transition-colors"
@@ -1923,33 +1948,106 @@ export function ChatView({
                                       {isOpen ? 'Hide' : 'Preview'}
                                     </button>
                                   )}
+                                  {canEdit && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setEditingFile(
+                                          isEditing
+                                            ? null
+                                            : { id: file.id, name: file.name, mimeType: file.mimeType, content: file.content }
+                                        )
+                                      }
+                                      className={`inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium rounded-lg border transition-colors ${
+                                        isEditing
+                                          ? 'bg-slate-900 dark:bg-white border-slate-900 dark:border-white text-white dark:text-slate-900'
+                                          : 'bg-white dark:bg-[#111827] border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-blue-500'
+                                      }`}
+                                    >
+                                      <Pencil className="w-3.5 h-3.5" />
+                                      {isEditing ? 'Close editor' : 'Edit'}
+                                    </button>
+                                  )}
                                 </div>
                               );
                             })}
                           </div>
                           {msg.generatedFiles.map((file) => {
-                            if (previewFileId !== file.id) return null;
+                            const activeContent = editingFile?.id === file.id ? editingFile.content : file.content;
                             const kind = getPreviewKindFromFilename(file.name, file.mimeType);
-                            const doc = kind ? buildSandboxedPreviewDoc(kind, file.content) : null;
-                            if (!doc) return null;
+                            const doc = kind ? buildSandboxedPreviewDoc(kind, activeContent) : null;
                             return (
-                              <div
-                                key={`${file.id}-preview`}
-                                className="rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-white"
-                              >
-                                <div className="px-3 py-1.5 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between text-[11px] text-slate-500">
-                                  <span className="font-mono">{file.name} — sandboxed preview</span>
-                                  <button type="button" onClick={() => setPreviewFileId(null)} className="hover:text-slate-900 dark:hover:text-white">
-                                    Close
-                                  </button>
-                                </div>
-                                <iframe
-                                  title={`Preview ${file.name}`}
-                                  sandbox=""
-                                  srcDoc={doc}
-                                  className="w-full h-72 border-0 bg-white"
-                                />
-                              </div>
+                              <React.Fragment key={`${file.id}-extras`}>
+                                {editingFile?.id === file.id && (
+                                  <div className="rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827]">
+                                    <div className="px-3 py-1.5 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between gap-2 text-[11px] text-slate-500">
+                                      <span className="font-mono truncate">Editing {file.name}</span>
+                                      <div className="flex items-center gap-2">
+                                        <button
+                                          type="button"
+                                          onClick={async () => {
+                                            const blob = await generatedFileToBlob({
+                                              name: editingFile.name,
+                                              mimeType: editingFile.mimeType,
+                                              content: editingFile.content,
+                                            });
+                                            triggerDownload(blob, editingFile.name);
+                                          }}
+                                          className="px-2 py-0.5 rounded bg-blue-600 text-white font-medium hover:bg-blue-700"
+                                        >
+                                          Download edited
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setAttachments((prev) => [
+                                              ...prev.slice(0, 4),
+                                              {
+                                                id: generateSafeId('att'),
+                                                name: editingFile.name,
+                                                mimeType: editingFile.mimeType,
+                                                size: editingFile.content.length,
+                                                kind: 'text',
+                                                dataBase64: '',
+                                                textContent: editingFile.content.slice(0, 35000),
+                                              },
+                                            ]);
+                                            setEditingFile(null);
+                                            setNotice(`Attached "${editingFile.name}" — describe edits for ria to apply.`);
+                                          }}
+                                          className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                        >
+                                          Send to ria
+                                        </button>
+                                      </div>
+                                    </div>
+                                    <textarea
+                                      rows={8}
+                                      value={editingFile.content}
+                                      onChange={(e) =>
+                                        setEditingFile((prev) => (prev ? { ...prev, content: e.target.value } : prev))
+                                      }
+                                      className="w-full p-3 font-mono text-xs bg-slate-950 text-slate-100 focus:outline-none"
+                                    />
+                                  </div>
+                                )}
+                                {previewFileId === file.id && doc && (
+                                  <div className="rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-white">
+                                    <div className="px-3 py-1.5 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between text-[11px] text-slate-500">
+                                      <span className="font-mono">{file.name} — sandboxed preview</span>
+                                      <button type="button" onClick={() => setPreviewFileId(null)} className="hover:text-slate-900 dark:hover:text-white">
+                                        Close
+                                      </button>
+                                    </div>
+                                    <iframe
+                                      title={`Preview ${file.name}`}
+                                      sandbox=""
+                                      srcDoc={doc}
+                                      className="w-full h-72 border-0 bg-white"
+                                    />
+                                  </div>
+                                )}
+                              </React.Fragment>
                             );
                           })}
                         </div>
@@ -2090,7 +2188,7 @@ export function ChatView({
                     ref={fileInputRef}
                     type="file"
                     multiple
-                    accept="image/*,audio/*,.pdf,.txt,.md,.csv,.json,.js,.ts,.tsx,.py,.html,.css,.sql"
+                    accept="image/*,.svg,.png,audio/*,.pdf,.doc,.docx,.txt,.md,.csv,.json,.js,.ts,.tsx,.py,.html,.htm,.css,.sql"
                     onChange={handleFileChange}
                     className="hidden"
                   />

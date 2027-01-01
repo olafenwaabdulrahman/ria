@@ -40,7 +40,7 @@ export interface PromptUnderstanding {
     wantsShort: boolean;
     wantsDetailed: boolean;
     wantsCode: boolean;
-    fileExt: 'html' | 'css' | 'js' | 'ts' | 'json' | 'csv' | 'md' | 'svg' | null;
+    fileExt: 'html' | 'css' | 'js' | 'ts' | 'json' | 'csv' | 'md' | 'svg' | 'txt' | 'doc' | 'pdf' | 'png' | null;
   };
   colors: string[];
   questionWord: string | null;
@@ -180,24 +180,30 @@ export function understandPrompt(prompt: string): PromptUnderstanding {
   const questionWord = qMatch ? qMatch[1] : null;
 
   let fileExt: PromptUnderstanding['formatHints']['fileExt'] = null;
-  if (/\b(csv|spreadsheet|table file)\b/.test(lower)) fileExt = 'csv';
+  if (/\b(\.pdf|pdf)\b/.test(lower)) fileExt = 'pdf';
+  else if (/\b(\.doc|\.docx|word doc|word document|doc file)\b/.test(lower)) fileExt = 'doc';
+  else if (/\b(\.txt|text file|plain text|txt file|note file)\b/.test(lower)) fileExt = 'txt';
+  else if (/\b(\.png|png file|png image)\b/.test(lower)) fileExt = 'png';
+  else if (/\b(csv|spreadsheet|table file)\b/.test(lower)) fileExt = 'csv';
   else if (/\bjson\b/.test(lower)) fileExt = 'json';
-  else if (/\b(html|webpage|web page|landing page|website)\b/.test(lower)) fileExt = 'html';
-  else if (/\bcss\b/.test(lower) && /\b(file|style|snippet|sheet|button|card|theme)\b/.test(lower)) fileExt = 'css';
+  else if (/\b(\.html|html|webpage|web page|landing page|website)\b/.test(lower)) fileExt = 'html';
+  else if (/\b(\.css|css)\b/.test(lower) && /\b(file|style|snippet|sheet|button|card|theme|image|export|create|make|generate)\b/.test(lower)) fileExt = 'css';
   else if (/\b(typescript|\.ts)\b/.test(lower) && /\b(file|script|module|function|code)\b/.test(lower)) fileExt = 'ts';
-  else if (/\b(javascript|\.js|script)\b/.test(lower) && /\b(file|script|module|function|code)\b/.test(lower)) fileExt = 'js';
+  else if (/\b(javascript|\.js|js file|script)\b/.test(lower) && /\b(file|script|module|function|code|create|make|generate)\b/.test(lower)) fileExt = 'js';
   else if (/\b(markdown|\.md|readme|report doc)\b/.test(lower)) fileExt = 'md';
-  else if (/\bsvg\b/.test(lower) && /\b(file|export|code)\b/.test(lower)) fileExt = 'svg';
+  else if (/\b(\.svg|svg)\b/.test(lower) && /\b(file|export|code|create|make|generate|save)\b/.test(lower)) fileExt = 'svg';
 
   const wantsVisual =
+    fileExt !== 'png' &&
     /(draw|create|generate|make|render|design|sketch|paint|illustrate|show)\s+(?:me\s+)?(?:an?\s+)?(?:[a-z]+\s+){0,2}(image|visual|svg|diagram|illustration|picture|art|poster|banner|logo|chart|icon|card|landscape|scene|graph)/i.test(
       lower
     );
   const wantsFile =
     !wantsVisual &&
-    /(create|generate|write|build|export|make|produce)\s+(?:me\s+)?(?:an?\s+)?(?:[a-z]+\s+){0,2}(file|csv|json|html|webpage|web page|landing page|markdown|md|readme|stylesheet|css file|document|report)/i.test(
-      lower
-    );
+    (Boolean(fileExt && /\b(create|generate|write|build|export|make|produce|save|send|convert)\b/i.test(lower)) ||
+      /(create|generate|write|build|export|make|produce|save|send)\s+(?:me\s+)?(?:an?\s+)?(?:[a-z]+\s+){0,2}(file|pdf|doc|docx|word|txt|text|png|csv|json|html|webpage|web page|landing page|markdown|md|readme|stylesheet|css|js|javascript|svg|document|report)/i.test(
+        lower
+      ));
   const wantsCode =
     !wantsFile &&
     /(write|create|build|show|give|implement|code|function|snippet|class|algorithm|example)\b/i.test(lower) &&
@@ -849,8 +855,67 @@ export function synthesizeCreativeFile(
     };
   }
 
-  if (ext === 'svg') {
+  if (ext === 'txt') {
+    const bodyLines =
+      relevant.length > 0
+        ? relevant.map((r) => `[${r.intent.toUpperCase()}]\n${r.response}`)
+        : understanding.topics.length > 0
+          ? understanding.topics.map((t) => `- ${t.charAt(0).toUpperCase() + t.slice(1)}: notes prepared for ${topicTitle}.`)
+          : ['Created natively by ria.'];
+    return {
+      name: `${slug}.txt`,
+      mimeType: 'text/plain',
+      content: `${topicTitle}\n${'='.repeat(Math.max(12, topicTitle.length))}\nPrompt: ${prompt}\nCreated: ${new Date().toISOString()}\n\n${bodyLines.join('\n\n')}\n`,
+    };
+  }
+
+  if (ext === 'pdf') {
+    const bodyLines =
+      relevant.length > 0
+        ? relevant.map((r) => `${r.intent.toUpperCase()}\n${r.response}`)
+        : understanding.topics.length > 0
+          ? understanding.topics.map((t) => `${t.charAt(0).toUpperCase() + t.slice(1)}: Structured overview and practical details for ${topicTitle}.`)
+          : ['Structured PDF document generated natively by ria.'];
+    return {
+      name: `${slug}.pdf`,
+      mimeType: 'application/pdf',
+      content: `Prompt: ${prompt}\nDate: ${new Date().toLocaleDateString()}\n\n${bodyLines.join('\n\n')}\n`,
+    };
+  }
+
+  if (ext === 'doc') {
+    const bodyHtml = (
+      relevant.length > 0
+        ? relevant.map((r) => `<h2>${escapeXml(r.intent)}</h2><p>${escapeXml(r.response).replace(/\n/g, '<br/>')}</p>`)
+        : understanding.topics.map((t) => `<h2>${escapeXml(t.charAt(0).toUpperCase() + t.slice(1))}</h2><p>Notes and key points for ${escapeXml(t)} in ${escapeXml(topicTitle)}.</p>`)
+    ).join('\n');
+    const docHtml = `<!DOCTYPE html>
+<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">
+<head>
+  <meta charset="utf-8" />
+  <title>${escapeXml(topicTitle)}</title>
+  <style>
+    body { font-family: Calibri, Arial, sans-serif; color: #0f172a; line-height: 1.6; margin: 32px; }
+    h1 { color: ${dark}; border-bottom: 2px solid ${primary}; padding-bottom: 6px; }
+    h2 { color: ${primary}; margin-top: 18px; }
+    p { font-size: 11pt; }
+    .meta { color: #64748b; font-size: 9.5pt; margin-bottom: 18px; }
+  </style>
+</head>
+<body>
+  <h1>${escapeXml(topicTitle)}</h1>
+  <p class="meta">Prompt: ${escapeXml(prompt)} | Created by ria${brain ? ` v${escapeXml(brain.version)}` : ''}</p>
+  ${bodyHtml || '<p>Generated natively by ria.</p>'}
+</body>
+</html>`;
+    return { name: `${slug}.doc`, mimeType: 'application/msword', content: docHtml };
+  }
+
+  if (ext === 'svg' || ext === 'png') {
     const visual = synthesizeCreativeSvg(prompt, { seed: options.seed, learnedWords: brain?.vocab });
+    if (ext === 'png') {
+      return { name: `${slug}.png`, mimeType: 'image/png', content: visual.svg };
+    }
     return { name: `${slug}.svg`, mimeType: 'image/svg+xml', content: visual.svg };
   }
 
@@ -907,3 +972,163 @@ ${cardsHtml}
 
   return { name: `${slug}.html`, mimeType: 'text/html', content: html };
 }
+
+/**
+ * Edits or converts a user-attached text/code/doc/svg file natively based on
+ * the user's instruction, returning a downloadable updated file.
+ */
+export function editAttachedFile(
+  prompt: string,
+  file: { name: string; mimeType: string; content: string },
+  brain: LearnedBrainLike | null
+): { name: string; mimeType: string; content: string; summary: string } | null {
+  const lower = prompt.toLowerCase();
+  const isEditIntent = /\b(edit|modify|update|change|replace|rewrite|add|append|insert|improve|polish|clean|format|fix|convert|turn|export|save as|make it)\b/.test(
+    lower
+  );
+  if (!isEditIntent || !file.content || !file.content.trim()) return null;
+
+  const understanding = understandPrompt(prompt);
+  const [dark, primary, light] = resolvePalette(understanding.colors, lower, createRng());
+  const baseName = file.name.replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_-]/g, '_') || 'ria_edited';
+  const origExt = (file.name.split('.').pop() || 'txt').toLowerCase();
+  let targetExt = understanding.formatHints.fileExt || origExt;
+  if (!['txt', 'doc', 'pdf', 'html', 'css', 'js', 'ts', 'svg', 'png', 'md', 'json', 'csv'].includes(targetExt)) {
+    targetExt = origExt === 'htm' ? 'html' : 'txt';
+  }
+
+  let next = file.content;
+  const changes: string[] = [];
+
+  // 1. Explicit "replace X with Y" instruction
+  const replaceMatch = prompt.match(/replace\s+["']?([^"']+?)["']?\s+(?:with|to)\s+["']?([^"']+?)["']?(?:$|[.!])/i);
+  if (replaceMatch) {
+    const [, fromText, toText] = replaceMatch;
+    if (fromText && next.toLowerCase().includes(fromText.toLowerCase())) {
+      const escaped = fromText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      next = next.replace(new RegExp(escaped, 'gi'), toText);
+      changes.push(`replaced "${fromText}" with "${toText}"`);
+    }
+  }
+
+  // 2. Explicit title change
+  const titleMatch = prompt.match(/(?:title|heading)\s+(?:to|as)\s+["']?([^"'\n.]{2,80})["']?/i);
+  if (titleMatch) {
+    const newTitle = titleMatch[1].trim();
+    if (origExt === 'html' || origExt === 'htm') {
+      next = next.replace(/<title>[\s\S]*?<\/title>/i, `<title>${escapeXml(newTitle)}</title>`);
+      next = next.replace(/<h1([^>]*)>[\s\S]*?<\/h1>/i, `<h1$1>${escapeXml(newTitle)}</h1>`);
+      changes.push(`updated title to "${newTitle}"`);
+    }
+  }
+
+  // 3. Theme / color styling updates for HTML, CSS, or SVG
+  if ((origExt === 'html' || origExt === 'htm') && /\b(dark|night|theme|style|modern|responsive|footer|color)\b/.test(lower)) {
+    if (/\b(dark|night)\b/.test(lower)) {
+      const darkStyle = `<style data-ria-edit="dark">body{background:#0b0f17!important;color:#f1f5f9!important}header{background:linear-gradient(135deg,${dark},${primary})!important;color:#fff!important}.card,section,article{background:#111827!important;color:#e2e8f0!important;border-color:#1e293b!important}a{color:${light}!important}</style>`;
+      next = /<\/head>/i.test(next) ? next.replace(/<\/head>/i, `${darkStyle}\n</head>`) : `${darkStyle}\n${next}`;
+      changes.push('applied dark theme styling');
+    } else if (understanding.colors.length > 0) {
+      const colorStyle = `<style data-ria-edit="palette">header,.hero{background:linear-gradient(135deg,${dark},${primary})!important;color:#fff!important}a,h1,h2{color:${primary}}</style>`;
+      next = /<\/head>/i.test(next) ? next.replace(/<\/head>/i, `${colorStyle}\n</head>`) : `${colorStyle}\n${next}`;
+      changes.push(`updated palette (${understanding.colors.join(', ')})`);
+    }
+    if (/\bfooter\b/.test(lower) && !/<footer\b/i.test(next)) {
+      const footer = `<footer style="padding:24px;text-align:center;font-size:13px;opacity:.75;">Edited with ria${brain ? ` v${escapeXml(brain.version)}` : ''}</footer>`;
+      next = /<\/body>/i.test(next) ? next.replace(/<\/body>/i, `${footer}\n</body>`) : `${next}\n${footer}`;
+      changes.push('added footer section');
+    }
+  } else if (origExt === 'css' && /\b(dark|theme|responsive|minify|clean|color)\b/.test(lower)) {
+    if (/\bminify\b/.test(lower)) {
+      next = next.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\s+/g, ' ').replace(/\s*([{}:;,])\s*/g, '$1').trim();
+      changes.push('minified CSS');
+    } else if (understanding.colors.length > 0 || /\bdark\b/.test(lower)) {
+      next = `:root {\n  --ria-dark: ${dark};\n  --ria-primary: ${primary};\n  --ria-light: ${light};\n}\n\n${next}`;
+      changes.push('added theme color variables');
+    }
+  } else if ((origExt === 'js' || origExt === 'ts') && /\b(comment|header|clean|strict|export)\b/.test(lower)) {
+    if (!next.trimStart().startsWith('//') && !next.trimStart().startsWith('/*')) {
+      next = `// Edited by ria${brain ? ` v${brain.version}` : ''} — ${new Date().toISOString().slice(0, 10)}\n'use strict';\n\n${next}`;
+      changes.push('added header comment and strict mode');
+    }
+  }
+
+  // 4. Append explicit line if requested ("add line: ..." / "append ...")
+  const appendMatch = prompt.match(/(?:add|append|insert)(?:\s+line|\s+note|\s+text)?[:\s]+["']?([^"'\n]{3,300})["']?$/i);
+  if (appendMatch && !/\b(dark|footer|title|comment|theme|color)\b/i.test(appendMatch[1])) {
+    const addition = appendMatch[1].trim();
+    if (origExt === 'html' || origExt === 'htm') {
+      const snippet = `<p>${escapeXml(addition)}</p>`;
+      next = /<\/body>/i.test(next) ? next.replace(/<\/body>/i, `${snippet}\n</body>`) : `${next}\n${snippet}`;
+    } else {
+      next = `${next.trimEnd()}\n\n${addition}\n`;
+    }
+    changes.push('appended requested content');
+  }
+
+  // 5. Format conversion across .txt, .doc, .pdf, .html, .css, .svg, .png
+  const plain = next.replace(/<style[\s\S]*?<\/style>/gi, '').replace(/<script[\s\S]*?<\/script>/gi, '').replace(/<[^>]+>/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  let mimeType = file.mimeType || 'text/plain';
+  let outName = `${baseName}_edited.${targetExt}`;
+
+  if (targetExt === 'txt') {
+    if (origExt === 'html' || origExt === 'htm' || origExt === 'doc') next = plain;
+    mimeType = 'text/plain';
+    if (origExt !== 'txt') changes.push('converted to plain .txt');
+  } else if (targetExt === 'pdf') {
+    next = plain || next;
+    mimeType = 'application/pdf';
+    if (origExt !== 'pdf') changes.push('formatted for .pdf download');
+  } else if (targetExt === 'doc') {
+    if (origExt !== 'doc' && !/<!doctype\s+html/i.test(next)) {
+      next = `<!DOCTYPE html><html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word"><head><meta charset="utf-8"><title>${escapeXml(baseName)}</title><style>body{font-family:Calibri,Arial,sans-serif;line-height:1.55;margin:28px;color:#0f172a}h1{color:${primary}}</style></head><body><h1>${escapeXml(baseName.replace(/_/g, ' '))}</h1><p>${escapeXml(plain || next).replace(/\n/g, '<br/>')}</p></body></html>`;
+    }
+    mimeType = 'application/msword';
+    if (origExt !== 'doc') changes.push('converted to Word .doc');
+  } else if (targetExt === 'html') {
+    if (origExt !== 'html' && origExt !== 'htm') {
+      next = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeXml(baseName)}</title><style>body{font-family:system-ui,sans-serif;margin:0;padding:40px 24px;background:#f8fafc;color:#0f172a}main{max-width:820px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:28px}pre{white-space:pre-wrap;line-height:1.6}</style></head><body><main><h1>${escapeXml(baseName.replace(/_/g, ' '))}</h1><pre>${escapeXml(next)}</pre></main></body></html>`;
+      changes.push('wrapped in previewable .html');
+    }
+    mimeType = 'text/html';
+  } else if (targetExt === 'css') {
+    if (origExt === 'svg') {
+      const encoded = encodeURIComponent(next).replace(/'/g, '%27');
+      next = `.ria-asset {\n  display: inline-block;\n  width: 100%;\n  min-height: 220px;\n  background: url("data:image/svg+xml,${encoded}") center / contain no-repeat;\n}\n`;
+      changes.push('converted SVG to CSS background snippet');
+    }
+    mimeType = 'text/css';
+  } else if (targetExt === 'svg') {
+    mimeType = 'image/svg+xml';
+  } else if (targetExt === 'png') {
+    if (!next.trim().startsWith('<svg')) {
+      const visual = synthesizeCreativeSvg(baseName.replace(/_/g, ' '), { learnedWords: brain?.vocab });
+      next = visual.svg;
+    }
+    mimeType = 'image/png';
+    changes.push('prepared for .png export');
+  } else if (targetExt === 'js') {
+    mimeType = 'text/javascript';
+  } else if (targetExt === 'ts') {
+    mimeType = 'text/plain';
+  } else if (targetExt === 'json') {
+    mimeType = 'application/json';
+  } else if (targetExt === 'csv') {
+    mimeType = 'text/csv';
+  } else if (targetExt === 'md') {
+    mimeType = 'text/markdown';
+  }
+
+  if (changes.length === 0) {
+    next = `${next.trimEnd()}\n`;
+    changes.push('cleaned whitespace and prepared updated copy');
+  }
+
+  return {
+    name: outName,
+    mimeType,
+    content: next,
+    summary: `Edited **${file.name}** → **${outName}** (${changes.join('; ')}).`,
+  };
+}
+

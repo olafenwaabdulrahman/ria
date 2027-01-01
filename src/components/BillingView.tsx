@@ -77,8 +77,16 @@ export function BillingView({
         </span>
       </div>
 
-      <div className="px-4 py-2.5 text-xs text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-lg">
-        Billing is currently paused — generate and use API keys for free in <span className="font-medium">API &amp; Sandbox</span>. Paystack plans and top-ups can be activated later when you are ready.
+      <div
+        className={`px-4 py-2.5 text-xs rounded-lg border ${
+          paystackConfigured
+            ? 'text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800'
+            : 'text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800'
+        }`}
+      >
+        {paystackConfigured
+          ? 'Live Paystack billing is active — choose a plan or token pack below to open secure checkout and credit your account automatically.'
+          : 'Paystack public key is ready. Add PAYSTACK_SECRET_KEY in Settings → Secrets (and on Render) to complete live payment initialization and verification.'}
       </div>
 
       {notice && (

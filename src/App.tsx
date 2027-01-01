@@ -184,6 +184,8 @@ function WorkspaceApp() {
   const [mode, setMode] = useState<RuntimeMode>('cloud');
   const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
   const [paystackConfigured, setPaystackConfigured] = useState(false);
+  const [paystackPublicKey, setPaystackPublicKey] = useState('pk_live_744b0fe25fa9ba815187b596d19376cba7a9d3f0');
+  const autoVerifiedRef = useRef<string | null>(null);
 
   const [profile, setProfile] = useState<UserProfileData | null>(null);
   const [conversations, setConversations] = useState<ConversationMeta[]>([]);
@@ -230,7 +232,10 @@ function WorkspaceApp() {
 
     fetch('/api/health')
       .then((r) => r.json())
-      .then((d: { paystackConfigured?: boolean }) => setPaystackConfigured(Boolean(d.paystackConfigured)))
+      .then((d: { paystackConfigured?: boolean; paystackPublicKey?: string }) => {
+        setPaystackConfigured(Boolean(d.paystackConfigured));
+        if (d.paystackPublicKey) setPaystackPublicKey(d.paystackPublicKey);
+      })
       .catch(() => {});
 
     testConnection();
@@ -1148,7 +1153,7 @@ function WorkspaceApp() {
     description: string;
   }) => {
     if (!user) throw new Error('Please sign in first.');
-    const res = await fetch('/api/paystack/initialize', {
+    const res = await authFetch('/api/paystack/initialize', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1160,8 +1165,10 @@ function WorkspaceApp() {
     });
     const data = (await res.json()) as {
       configured?: boolean;
+      publicKey?: string;
       reference?: string;
       authorization_url?: string;
+      access_code?: string;
       message?: string;
       error?: string;
     };
@@ -1200,18 +1207,72 @@ function WorkspaceApp() {
     });
     setTransactions((prev) => [tx, ...prev]);
 
+    const activePubKey = data.publicKey || paystackPublicKey;
+    const w = window as unknown as {
+      PaystackPop?: {
+        setup: (opts: {
+          key: string;
+          email: string;
+          amount: number;
+          currency: string;
+          ref: string;
+          access_code?: string;
+          callback: (resp: { reference?: string }) => void;
+          onClose: () => void;
+        }) => { openIframe: () => void };
+      };
+    };
+
+    if (data.configured && data.access_code && activePubKey && w.PaystackPop?.setup) {
+      return await new Promise<{ authorizationUrl?: string; message?: string }>((resolve) => {
+        try {
+          const handler = w.PaystackPop!.setup({
+            key: activePubKey,
+            email: user.email || 'user@example.com',
+            amount: Math.round(params.amountNgn * 100),
+            currency: 'NGN',
+            ref,
+            access_code: data.access_code,
+            callback: () => {
+              void handleVerifyTransaction(tx)
+                .then((msg) => resolve({ message: msg }))
+                .catch((err) =>
+                  resolve({
+                    authorizationUrl: data.authorization_url,
+                    message: err instanceof Error ? err.message : 'Payment completed — click Verify below.',
+                  })
+                );
+            },
+            onClose: () => {
+              resolve({
+                authorizationUrl: data.authorization_url,
+                message: 'Checkout window closed. Click Open Paystack checkout or Verify if you already paid.',
+              });
+            },
+          });
+          handler.openIframe();
+        } catch {
+          resolve({ authorizationUrl: data.authorization_url, message: data.message });
+        }
+      });
+    }
+
     return { authorizationUrl: data.authorization_url, message: data.message };
   };
 
   const handleVerifyTransaction = async (tx: TransactionItem): Promise<string> => {
-    const res = await fetch(`/api/paystack/verify/${encodeURIComponent(tx.reference)}`);
+    const res = await authFetch(`/api/paystack/verify/${encodeURIComponent(tx.reference)}`);
     const data = (await res.json()) as {
       configured?: boolean;
       verified?: boolean;
       status?: 'pending' | 'success' | 'failed';
       channel?: string;
       message?: string;
+      error?: string;
     };
+    if (!res.ok) {
+      return data.error || 'Could not verify transaction with Paystack.';
+    }
     if (!data.configured) {
       return data.message || 'PAYSTACK_SECRET_KEY is not configured on the server.';
     }
@@ -1240,6 +1301,25 @@ function WorkspaceApp() {
     }
     return 'Transaction is still pending on Paystack.';
   };
+
+  // Auto-verify when Paystack redirects back with ?reference=... or ?trxref=...
+  useEffect(() => {
+    if (!user || transactions.length === 0) return;
+    const params = new URLSearchParams(window.location.search);
+    const ref = params.get('reference') || params.get('trxref');
+    if (!ref || autoVerifiedRef.current === ref) return;
+    const match = transactions.find((t) => t.reference === ref && t.status === 'pending');
+    if (!match) return;
+    autoVerifiedRef.current = ref;
+    setActiveView('billing');
+    void handleVerifyTransaction(match).finally(() => {
+      params.delete('reference');
+      params.delete('trxref');
+      const next = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, '', next);
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, transactions]);
 
   const handlePublishRelease = async (notes: string, version: string) => {
     if (!user) return;
@@ -2211,6 +2291,7 @@ function WorkspaceApp() {
               onGoToDownloads={() => setActiveView('source')}
               isGuest={!user}
               onSignIn={() => handleOpenSignIn('signin')}
+              onLogout={user ? signOutUser : () => setOfflineGuest(false)}
               onModeChange={setMode}
               onSelectConversation={setActiveConversationId}
               onNewConversation={() => {

@@ -7,6 +7,7 @@ import {
 } from './riaContext';
 import { analyzeFileContent } from './riaMultimodal';
 import {
+  editAttachedFile,
   fastTokenize,
   synthesizeCreativeFile,
   synthesizeCreativeSvg,
@@ -941,8 +942,30 @@ export async function inferWithRiaBrain(
     }
   }
 
-  // 3. Creative file generation
-  if (understanding.intentType === 'file_gen') {
+  // 3. Edit attached files OR create new tailored files
+  let editedSummary = '';
+  for (const att of attachments) {
+    if (att.textContent) {
+      const edited = editAttachedFile(
+        prompt,
+        { name: att.name, mimeType: att.mimeType, content: att.textContent },
+        brain
+      );
+      if (edited) {
+        generatedFiles.push({
+          id: `file_${Date.now()}_${generatedFiles.length}`,
+          name: edited.name,
+          mimeType: edited.mimeType,
+          content: edited.content,
+          createdAt: Date.now(),
+        });
+        editedSummary = editedSummary ? `${editedSummary}\n${edited.summary}` : edited.summary;
+        thoughts.push(`Edited attached file "${att.name}" -> "${edited.name}".`);
+        break;
+      }
+    }
+  }
+  if (generatedFiles.length === 0 && understanding.intentType === 'file_gen') {
     const file = synthesizeCreativeFile(prompt, brain, { seed: options.seed });
     generatedFiles.push({
       id: `file_${Date.now()}`,
@@ -952,6 +975,9 @@ export async function inferWithRiaBrain(
       createdAt: Date.now(),
     });
     thoughts.push(`Synthesized tailored file "${file.name}" (${file.mimeType}) from prompt intent and learned context.`);
+  }
+  if (editedSummary) {
+    attachmentSections.push(editedSummary);
   }
 
   // 4. Trained picture lookup or creative SVG generation

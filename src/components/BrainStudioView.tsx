@@ -11,11 +11,13 @@ import {
 import {
   BookOpen,
   Check,
+  Code2,
   Copy,
   Cpu,
   Database,
   Download,
   ExternalLink,
+  Eye,
   FlaskConical,
   Gauge,
   Globe,
@@ -239,8 +241,20 @@ export function BrainStudioView({
   synonyms = {},
   onSaveCustomDictionary,
 }: BrainStudioViewProps) {
-  const [subTab, setSubTab] = useState<'platform' | 'overview' | 'corpus' | 'dictionary' | 'pictures' | 'queue'>(
+  const [subTab, setSubTab] = useState<'platform' | 'overview' | 'corpus' | 'code' | 'dictionary' | 'pictures' | 'queue'>(
     isAdmin ? 'platform' : 'overview'
+  );
+  // Code snippet training state
+  const [codeLang, setCodeLang] = useState('html');
+  const [codePrompt, setCodePrompt] = useState('');
+  const [codeSnippet, setCodeSnippet] = useState('');
+  const [codeExplanation, setCodeExplanation] = useState('');
+  const [codePreviewOpen, setCodePreviewOpen] = useState(false);
+  const [savingCode, setSavingCode] = useState(false);
+  const [codeNotice, setCodeNotice] = useState<string | null>(null);
+  const codeSamples = useMemo(
+    () => trainingSamples.filter((s) => s.kind === 'code'),
+    [trainingSamples]
   );
   const [consolidating, setConsolidating] = useState(false);
   const [consolidationNotice, setConsolidationNotice] = useState<string | null>(null);
@@ -935,6 +949,7 @@ export function BrainStudioView({
               ['platform', `Teach (${pendingUnknownCount + pendingCorrectionCount})`],
               ['overview', 'Deploy & Storage'],
               ['corpus', `Corpus (${trainingSamples.length})`],
+              ['code', `Code (${codeSamples.length})`],
               ['dictionary', `Dict (${Object.keys(dictDraft).length + Object.keys(synDraft).length})`],
               ['pictures', `Pictures (${pictureSamples.length})`],
               ['queue', `Queue (${pendingQueue.length})`],
@@ -2382,6 +2397,196 @@ export function BrainStudioView({
                   </div>
                 );
               })
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB: Code Snippets & Explanations Training */}
+      {subTab === 'code' && (
+        <div className="space-y-6">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!codePrompt.trim() || !codeSnippet.trim()) return;
+              setSavingCode(true);
+              setCodeNotice(null);
+              setErrorMsg(null);
+              try {
+                const fence = `\`\`\`${codeLang}\n${codeSnippet.trim()}\n\`\`\``;
+                const fullResponse = codeExplanation.trim()
+                  ? `${fence}\n\n${codeExplanation.trim()}`
+                  : fence;
+                await onAddTrainingSample({
+                  kind: 'code',
+                  intent: `coding_${codeLang}`.slice(0, 64),
+                  prompt: codePrompt.trim().slice(0, 8000),
+                  response: fullResponse.slice(0, 20000),
+                  source: 'admin',
+                });
+                setCodePrompt('');
+                setCodeSnippet('');
+                setCodeExplanation('');
+                setCodePreviewOpen(false);
+                setCodeNotice('Code snippet & explanation saved to training corpus. Re-train & deploy to bake into ria-core.');
+              } catch (err) {
+                setErrorMsg(err instanceof Error ? err.message : 'Could not save code snippet.');
+              } finally {
+                setSavingCode(false);
+              }
+            }}
+            className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white inline-flex items-center gap-2">
+                  <Code2 className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                  Train coding snippets &amp; explanations
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Teach ria reusable code patterns in HTML, CSS, JS, TS, Python, SQL, or SVG paired with plain-language explanations.
+                </p>
+              </div>
+              {['html', 'css', 'svg'].includes(codeLang) && codeSnippet.trim() && (
+                <button
+                  type="button"
+                  onClick={() => setCodePreviewOpen((v) => !v)}
+                  className={`h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium rounded-lg border transition-colors ${
+                    codePreviewOpen
+                      ? 'bg-blue-600 border-blue-600 text-white'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-blue-500'
+                  }`}
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  {codePreviewOpen ? 'Hide preview' : `Preview ${codeLang.toUpperCase()}`}
+                </button>
+              )}
+            </div>
+
+            {codeNotice && (
+              <div className="px-3 py-2 text-xs rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300">
+                {codeNotice}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+              <div>
+                <label className="block text-xs text-slate-500 mb-1">Language</label>
+                <select
+                  value={codeLang}
+                  onChange={(e) => {
+                    setCodeLang(e.target.value);
+                    setCodePreviewOpen(false);
+                  }}
+                  className="w-full h-9 px-3 text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                >
+                  {['html', 'css', 'javascript', 'typescript', 'python', 'sql', 'svg', 'json', 'bash'].map((lang) => (
+                    <option key={lang} value={lang}>
+                      {lang}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="sm:col-span-3">
+                <label className="block text-xs text-slate-500 mb-1">Prompt / question ria should recognize</label>
+                <input
+                  value={codePrompt}
+                  onChange={(e) => setCodePrompt(e.target.value)}
+                  placeholder="e.g. Create a responsive card layout in HTML and CSS"
+                  className="w-full h-9 px-3 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Code snippet</label>
+              <textarea
+                rows={7}
+                value={codeSnippet}
+                onChange={(e) => setCodeSnippet(e.target.value)}
+                placeholder="Paste clean, working code here..."
+                className="w-full p-3 text-xs font-mono bg-slate-950 text-slate-100 border border-slate-700 rounded-lg focus:outline-none focus:border-blue-500"
+              />
+            </div>
+
+            {codePreviewOpen && ['html', 'css', 'svg'].includes(codeLang) && codeSnippet.trim() && (
+              <div className="rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-white">
+                <div className="px-3 py-1.5 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-700 text-[11px] text-slate-500 font-mono">
+                  Sandboxed {codeLang.toUpperCase()} preview
+                </div>
+                <iframe
+                  title={`Admin ${codeLang} preview`}
+                  sandbox=""
+                  srcDoc={
+                    codeLang === 'html'
+                      ? codeSnippet
+                      : codeLang === 'svg'
+                        ? `<!doctype html><html><body style="margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh;background:#f8fafc">${codeSnippet}</body></html>`
+                        : `<!doctype html><html><head><style>body{font-family:system-ui,sans-serif;padding:20px;background:#f8fafc}</style><style>${codeSnippet}</style></head><body><div class="card"><h3>CSS Preview</h3><p>Sample text styled by your snippet.</p><button class="btn" type="button">Action</button></div></body></html>`
+                  }
+                  className="w-full h-64 border-0 bg-white"
+                />
+              </div>
+            )}
+
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Explanation (how &amp; why it works)</label>
+              <textarea
+                rows={3}
+                value={codeExplanation}
+                onChange={(e) => setCodeExplanation(e.target.value)}
+                placeholder="Explain key steps, trade-offs, or usage instructions..."
+                className="w-full p-3 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+              />
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={savingCode || !codePrompt.trim() || !codeSnippet.trim()}
+                className="h-9 px-4 inline-flex items-center gap-1.5 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg disabled:opacity-50"
+              >
+                {savingCode ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
+                {savingCode ? 'Saving...' : 'Save code lesson'}
+              </button>
+            </div>
+          </form>
+
+          <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3">
+            <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-white">
+              Trained code lessons ({codeSamples.length})
+            </h3>
+            {codeSamples.length === 0 ? (
+              <div className="py-6 text-center text-xs text-slate-500 border border-dashed border-slate-200 dark:border-slate-800 rounded-lg">
+                No coding lessons added yet. Use the form above to teach ria snippets and explanations.
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {codeSamples.map((s) => (
+                  <div
+                    key={s.id}
+                    className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/60 space-y-2"
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="space-y-0.5 min-w-0">
+                        <div className="text-[11px] font-mono text-blue-600 dark:text-blue-400">{s.intent}</div>
+                        <div className="text-xs font-medium text-slate-900 dark:text-white">{s.prompt}</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onDeleteTrainingSample(s.id)}
+                        aria-label="Delete code lesson"
+                        className="p-1 text-slate-400 hover:text-rose-500 shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <pre className="p-3 rounded-md bg-slate-950 text-slate-100 text-[11px] font-mono overflow-x-auto max-h-56">
+                      {s.response}
+                    </pre>
+                  </div>
+                ))}
+              </div>
             )}
           </div>
         </div>
