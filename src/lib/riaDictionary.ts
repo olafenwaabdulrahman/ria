@@ -87,16 +87,64 @@ export const CORE_DICTIONARY_WEIGHTS: Record<string, string> = {
   weight: 'A learned numeric value controlling how strongly an input influences a model output.',
 };
 
-const MAX_DICTIONARY_ENTRIES = 220;
+const MAX_DICTIONARY_ENTRIES = 320;
+
+export interface CustomDictionaryState {
+  entries: Record<string, string>;
+  synonyms: Record<string, string[]>;
+}
+
+/**
+ * Normalizes a custom Admin dictionary map (lowercased keys, trimmed values).
+ */
+export function normalizeCustomDictionary(
+  raw?: Record<string, string>
+): Record<string, string> {
+  if (!raw) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const term = k.trim().toLowerCase().slice(0, 40);
+    const def = String(v || '').trim().slice(0, 280);
+    if (term.length >= 2 && def.length >= 4) out[term] = def;
+  }
+  return out;
+}
+
+/**
+ * Normalizes synonym groups so prompts using alternate words map to canonical terms.
+ */
+export function normalizeSynonyms(
+  raw?: Record<string, string[]>
+): Record<string, string[]> {
+  if (!raw) return {};
+  const out: Record<string, string[]> = {};
+  for (const [k, list] of Object.entries(raw)) {
+    const canonical = k.trim().toLowerCase().slice(0, 40);
+    if (canonical.length < 2 || !Array.isArray(list)) continue;
+    const cleaned = Array.from(
+      new Set(
+        list
+          .map((s) => String(s || '').trim().toLowerCase().slice(0, 40))
+          .filter((s) => s.length >= 2 && s !== canonical)
+      )
+    ).slice(0, 12);
+    if (cleaned.length > 0) out[canonical] = cleaned;
+  }
+  return out;
+}
 
 /**
  * Extracts concise "X is ..." / "X means ..." definitions from training corpus text
- * and merges them with compact core dictionary weights (capped for low RAM usage).
+ * and merges them with compact core + Admin custom dictionary weights.
  */
 export function buildDictionaryWeights(
-  samples: Array<{ prompt: string; response: string }>
+  samples: Array<{ prompt: string; response: string }>,
+  customEntries?: Record<string, string>
 ): Record<string, string> {
-  const dict: Record<string, string> = { ...CORE_DICTIONARY_WEIGHTS };
+  const dict: Record<string, string> = {
+    ...CORE_DICTIONARY_WEIGHTS,
+    ...normalizeCustomDictionary(customEntries),
+  };
   const defPattern = /\b([a-z][a-z0-9_-]{2,24})\s+(?:is|means|refers to)\s+([^.!?\n]{14,140}[.!?]?)/gi;
 
   for (const s of samples) {
@@ -121,31 +169,41 @@ export function buildDictionaryWeights(
 }
 
 /**
- * Detects whether a prompt is asking for a word definition and resolves matching dictionary weights.
+ * Detects whether a prompt is asking for a word definition and resolves matching dictionary weights
+ * (including optional synonym lookup).
  */
 export function lookupDictionaryDefinition(
   prompt: string,
-  dictionary?: Record<string, string>
+  dictionary?: Record<string, string>,
+  synonyms?: Record<string, string[]>
 ): { term: string; definition: string } | null {
   const source = dictionary && Object.keys(dictionary).length > 0 ? dictionary : CORE_DICTIONARY_WEIGHTS;
   const lower = prompt.toLowerCase().trim().replace(/[?!.,;:]+$/g, '');
+
+  const resolveKey = (rawKey: string): string | null => {
+    const key = rawKey.toLowerCase();
+    if (source[key]) return key;
+    if (key.endsWith('s') && source[key.slice(0, -1)]) return key.slice(0, -1);
+    if (synonyms) {
+      for (const [canonical, alts] of Object.entries(synonyms)) {
+        if (alts.includes(key) && source[canonical]) return canonical;
+      }
+    }
+    return null;
+  };
 
   const explicit = lower.match(
     /^(?:define|definition of|meaning of|what does|what is(?: a| an| the)?|explain(?: the word| the term)?|tell me the meaning of)\s+([a-z][a-z0-9_-]{1,28})(?:\s+mean)?$/
   );
   if (explicit) {
-    const key = explicit[1].toLowerCase();
-    if (source[key]) return { term: key, definition: source[key] };
-    // Try stripping simple trailing plural 's'
-    if (key.endsWith('s') && source[key.slice(0, -1)]) {
-      const singular = key.slice(0, -1);
-      return { term: singular, definition: source[singular] };
-    }
+    const matched = resolveKey(explicit[1]);
+    if (matched) return { term: matched, definition: source[matched] };
   }
 
   // Single-word direct lookup (e.g. user simply types "entropy" or "wasm")
-  if (/^[a-z][a-z0-9_-]{2,24}$/.test(lower) && source[lower]) {
-    return { term: lower, definition: source[lower] };
+  if (/^[a-z][a-z0-9_-]{2,24}$/.test(lower)) {
+    const matched = resolveKey(lower);
+    if (matched) return { term: matched, definition: source[matched] };
   }
 
   return null;

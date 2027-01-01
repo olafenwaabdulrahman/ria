@@ -227,3 +227,12 @@ export interface PendingInsightItem {
   createdAt: number;
 }
 
+export interface PendingWebHitItem {
+  id: string;
+  query: string;
+  title: string;
+  snippet: string;
+  url: string;
+  source: 'duckduckgo' | 'wikipedia';
+  createdAt: number;
+}

@@ -14,7 +14,7 @@ import {
   thinkingToTemperature,
   understandPrompt,
 } from './riaThinking';
-import { buildDictionaryWeights } from './riaDictionary';
+import { buildDictionaryWeights, normalizeSynonyms } from './riaDictionary';
 import type {
   Attachment,
   GeneratedFile,
@@ -25,8 +25,8 @@ import type {
 } from './types';
 
 export const ADMIN_EMAIL = 'mulikatolafenwa822@gmail.com';
-export const INPUT_DIM = 64;
-export const HIDDEN_DIM = 24;
+export const INPUT_DIM = 128;
+export const HIDDEN_DIM = 48;
 
 export interface RiaBrainKnowledgeItem {
   id: string;
@@ -37,9 +37,20 @@ export interface RiaBrainKnowledgeItem {
   source: 'admin' | 'usage' | 'starter';
 }
 
+export interface RiaBrainEvalMetrics {
+  accuracy: number;
+  top3Accuracy: number;
+  macroF1: number;
+  avgConfidence: number;
+  unknownRate: number;
+  totalSamples: number;
+  perIntent: Array<{ intent: string; count: number; correct: number; accuracy: number }>;
+}
+
 export interface RiaBrainWeights {
   version: string;
   architecture: string;
+  optimizer?: 'adam' | 'sgd';
   vocab: string[];
   intents: string[];
   inputDim: number;
@@ -51,6 +62,7 @@ export interface RiaBrainWeights {
   ngrams: Record<string, Array<[string, number]>>;
   trigrams?: Record<string, Array<[string, number]>>;
   dictionary?: Record<string, string>;
+  synonyms?: Record<string, string[]>;
   knowledge: RiaBrainKnowledgeItem[];
   trainingStats: {
     epochs: number;
@@ -61,6 +73,9 @@ export interface RiaBrainWeights {
     ngramCount: number;
     qaCount: number;
     dictionaryCount?: number;
+    evalAccuracy?: number;
+    evalTop3?: number;
+    evalMacroF1?: number;
     trainedAt: number;
   };
 }
@@ -162,11 +177,12 @@ function getBrainIndex(brain: RiaBrainWeights): CachedBrainIndex {
   ) {
     return existing;
   }
+  const dim = brain.inputDim || INPUT_DIM;
   const docVecs: Float32Array[] = [];
   const docTokenSets: Set<string>[] = [];
   for (const k of brain.knowledge) {
     const docText = `${k.prompt} ${k.intent} ${k.response.slice(0, 220)}`;
-    docVecs.push(hashVector(docText));
+    docVecs.push(hashVector(docText, dim, brain.synonyms));
     docTokenSets.push(new Set(fastTokenize(docText)));
   }
   const index: CachedBrainIndex = {
@@ -184,26 +200,59 @@ function tokenize(text: string): string[] {
   return fastTokenize(text);
 }
 
-function hashVector(text: string): Float32Array {
-  const vec = new Float32Array(INPUT_DIM);
-  const tokens = tokenize(text);
+function expandWithSynonyms(tokens: string[], synonyms?: Record<string, string[]>): string[] {
+  if (!synonyms) return tokens;
+  const out = [...tokens];
+  const tokenSet = new Set(tokens);
+  for (const [canonical, alts] of Object.entries(synonyms)) {
+    if (tokenSet.has(canonical)) continue;
+    if (alts.some((alt) => tokenSet.has(alt))) {
+      out.push(canonical);
+      tokenSet.add(canonical);
+    }
+  }
+  return out;
+}
+
+function fnv1aHash(str: string): number {
+  let h = 2166136261;
+  for (let j = 0; j < str.length; j++) {
+    h ^= str.charCodeAt(j);
+    h = Math.imul(h, 16777619);
+  }
+  return h;
+}
+
+function hashVector(
+  text: string,
+  dim: number = INPUT_DIM,
+  synonyms?: Record<string, string[]>
+): Float32Array {
+  const vec = new Float32Array(dim);
+  const tokens = expandWithSynonyms(tokenize(text), synonyms);
   for (let i = 0; i < tokens.length; i++) {
-    const features = [tokens[i]];
-    if (i + 1 < tokens.length) features.push(`${tokens[i]}_${tokens[i + 1]}`);
-    for (const feat of features) {
-      let h = 2166136261;
-      for (let j = 0; j < feat.length; j++) {
-        h ^= feat.charCodeAt(j);
-        h = Math.imul(h, 16777619);
+    const tok = tokens[i];
+    // Signed feature hashing (unigrams)
+    const uh = fnv1aHash(tok);
+    vec[Math.abs(uh) % dim] += uh & 1 ? 1.0 : 0.92;
+    // Word bigrams
+    if (i + 1 < tokens.length) {
+      const bg = `${tok}_${tokens[i + 1]}`;
+      vec[Math.abs(fnv1aHash(bg)) % dim] += 0.65;
+    }
+    // Character 3-grams for typo/morphology resilience on dim >= 96
+    if (dim >= 96 && tok.length >= 4) {
+      const padded = `<${tok}>`;
+      for (let c = 0; c <= padded.length - 3 && c < 8; c++) {
+        const cg = `c:${padded.slice(c, c + 3)}`;
+        vec[Math.abs(fnv1aHash(cg)) % dim] += 0.25;
       }
-      const idx = Math.abs(h) % INPUT_DIM;
-      vec[idx] += feat.includes('_') ? 0.65 : 1.0;
     }
   }
   let norm = 0;
-  for (let i = 0; i < INPUT_DIM; i++) norm += vec[i] * vec[i];
+  for (let i = 0; i < dim; i++) norm += vec[i] * vec[i];
   const denom = Math.sqrt(norm) || 1;
-  for (let i = 0; i < INPUT_DIM; i++) vec[i] /= denom;
+  for (let i = 0; i < dim; i++) vec[i] /= denom;
   return vec;
 }
 
@@ -230,6 +279,8 @@ export function trainRiaBrain(
     version: string;
     epochs?: number;
     learningRate?: number;
+    customDictionary?: Record<string, string>;
+    synonyms?: Record<string, string[]>;
     onProgress?: (epoch: number, loss: number) => void;
   }
 ): RiaBrainWeights {
@@ -243,7 +294,14 @@ export function trainRiaBrain(
         }));
 
   const epochs = Math.max(5, Math.min(200, options.epochs ?? 45));
-  const lr = options.learningRate ?? 0.22;
+  // Adam converges cleanly with smaller LR; scale user LR smoothly if they kept older SGD value like 0.22
+  const rawLr = options.learningRate ?? 0.04;
+  const baseLr = rawLr > 0.12 ? Math.min(0.06, rawLr * 0.2) : Math.max(0.002, rawLr);
+  const weightDecay = 0.0005;
+  const beta1 = 0.9;
+  const beta2 = 0.999;
+  const eps = 1e-8;
+  const cleanSynonyms = normalizeSynonyms(options.synonyms);
 
   const wordCounts = new Map<string, number>();
   const ngramCounts = new Map<string, Map<string, number>>();
@@ -282,7 +340,7 @@ export function trainRiaBrain(
 
   const vocab = Array.from(wordCounts.entries())
     .sort((a, b) => b[1] - a[1])
-    .slice(0, 1800)
+    .slice(0, 2200)
     .map(([w]) => w);
 
   const intents = Array.from(intentSet);
@@ -308,7 +366,7 @@ export function trainRiaBrain(
     ngramTotal += top.length;
   }
 
-  // Deterministic Xavier initialization
+  // Deterministic He/Xavier initialization for ReLU hidden layer
   let seed = 42;
   const rand = () => {
     seed = (seed * 1664525 + 1013904223) >>> 0;
@@ -322,19 +380,60 @@ export function trainRiaBrain(
   const W2 = new Float64Array(HIDDEN_DIM * numIntents);
   const b2 = new Float64Array(numIntents);
 
+  // Adam first & second moment buffers
+  const mW1 = new Float64Array(W1.length);
+  const vW1 = new Float64Array(W1.length);
+  const mb1 = new Float64Array(b1.length);
+  const vb1 = new Float64Array(b1.length);
+  const mW2 = new Float64Array(W2.length);
+  const vW2 = new Float64Array(W2.length);
+  const mb2 = new Float64Array(b2.length);
+  const vb2 = new Float64Array(b2.length);
+
   for (let i = 0; i < W1.length; i++) W1[i] = rand() * 2 * scale1;
   for (let i = 0; i < W2.length; i++) W2[i] = rand() * 2 * scale2;
 
-  const trainX = effectiveSamples.map((s) => hashVector(`${s.prompt} ${s.kind}`));
+  const trainX = effectiveSamples.map((s) => hashVector(`${s.prompt} ${s.kind}`, INPUT_DIM, cleanSynonyms));
   const trainY = effectiveSamples.map((s) => Math.max(0, intents.indexOf((s.intent || 'general').trim().toLowerCase())));
 
   const lossHistory: number[] = [];
   const hidden = new Float64Array(HIDDEN_DIM);
   const logits = new Float64Array(numIntents);
   const dHidden = new Float64Array(HIDDEN_DIM);
+  const gW1 = new Float64Array(W1.length);
+  const gb1 = new Float64Array(b1.length);
+  const gW2 = new Float64Array(W2.length);
+  const gb2 = new Float64Array(b2.length);
+
+  const adamStep = (
+    param: Float64Array,
+    grad: Float64Array,
+    m: Float64Array,
+    v: Float64Array,
+    t: number,
+    lrT: number,
+    decay: number
+  ) => {
+    const invSamples = 1 / effectiveSamples.length;
+    const bc1 = 1 - Math.pow(beta1, t);
+    const bc2 = 1 - Math.pow(beta2, t);
+    for (let i = 0; i < param.length; i++) {
+      const g = grad[i] * invSamples + decay * param[i];
+      m[i] = beta1 * m[i] + (1 - beta1) * g;
+      v[i] = beta2 * v[i] + (1 - beta2) * g * g;
+      const mHat = m[i] / bc1;
+      const vHat = v[i] / bc2;
+      param[i] -= (lrT * mHat) / (Math.sqrt(vHat) + eps);
+    }
+  };
 
   for (let epoch = 1; epoch <= epochs; epoch++) {
     let totalLoss = 0;
+    gW1.fill(0);
+    gb1.fill(0);
+    gW2.fill(0);
+    gb2.fill(0);
+
     for (let sIdx = 0; sIdx < effectiveSamples.length; sIdx++) {
       const x = trainX[sIdx];
       const y = trainY[sIdx];
@@ -366,9 +465,9 @@ export function trainRiaBrain(
         const offset = o * HIDDEN_DIM;
         for (let h = 0; h < HIDDEN_DIM; h++) {
           dHidden[h] += W2[offset + h] * dLogit;
-          W2[offset + h] -= lr * dLogit * hidden[h];
+          gW2[offset + h] += dLogit * hidden[h];
         }
-        b2[o] -= lr * dLogit;
+        gb2[o] += dLogit;
       }
 
       for (let h = 0; h < HIDDEN_DIM; h++) {
@@ -376,18 +475,25 @@ export function trainRiaBrain(
         const dh = dHidden[h];
         const offset = h * INPUT_DIM;
         for (let i = 0; i < INPUT_DIM; i++) {
-          W1[offset + i] -= lr * dh * x[i];
+          gW1[offset + i] += dh * x[i];
         }
-        b1[h] -= lr * dh;
+        gb1[h] += dh;
       }
     }
+
+    // Cosine learning-rate annealing
+    const lrT = baseLr * (0.15 + 0.85 * 0.5 * (1 + Math.cos((Math.PI * (epoch - 1)) / Math.max(1, epochs))));
+    adamStep(W1, gW1, mW1, vW1, epoch, lrT, weightDecay);
+    adamStep(b1, gb1, mb1, vb1, epoch, lrT, 0);
+    adamStep(W2, gW2, mW2, vW2, epoch, lrT, weightDecay);
+    adamStep(b2, gb2, mb2, vb2, epoch, lrT, 0);
 
     const avgLoss = round4(totalLoss / effectiveSamples.length);
     lossHistory.push(avgLoss);
     options.onProgress?.(epoch, avgLoss);
   }
 
-  const dictionary = buildDictionaryWeights(effectiveSamples);
+  const dictionary = buildDictionaryWeights(effectiveSamples, options.customDictionary);
   const dictCount = Object.keys(dictionary).length;
   const parameterCount = W1.length + b1.length + W2.length + b2.length + ngramTotal + vocab.length + dictCount;
   const knowledge: RiaBrainKnowledgeItem[] = effectiveSamples.slice(0, 350).map((s) => ({
@@ -399,9 +505,10 @@ export function trainRiaBrain(
     source: s.source,
   }));
 
-  return {
+  const brain: RiaBrainWeights = {
     version: options.version,
-    architecture: 'ria-core v2 (MLP + Trigram/Bigram + Dictionary + Multimodal)',
+    architecture: 'ria-core v3 (128→48 MLP · Adam · Char3 + Trigram + Dict)',
+    optimizer: 'adam',
     vocab,
     intents,
     inputDim: INPUT_DIM,
@@ -413,6 +520,7 @@ export function trainRiaBrain(
     ngrams,
     trigrams,
     dictionary,
+    synonyms: Object.keys(cleanSynonyms).length > 0 ? cleanSynonyms : undefined,
     knowledge,
     trainingStats: {
       epochs,
@@ -426,20 +534,28 @@ export function trainRiaBrain(
       trainedAt: Date.now(),
     },
   };
+
+  const evalRes = evaluateRiaBrain(brain, effectiveSamples);
+  brain.trainingStats.evalAccuracy = evalRes.accuracy;
+  brain.trainingStats.evalTop3 = evalRes.top3Accuracy;
+  brain.trainingStats.evalMacroF1 = evalRes.macroF1;
+  return brain;
 }
 
 function predictIntent(
   brain: RiaBrainWeights,
   prompt: string
-): { intent: string; confidence: number } {
+): { intent: string; confidence: number; topPredictions: Array<{ intent: string; prob: number }> } {
   const numIntents = brain.intents.length;
-  if (numIntents === 0) return { intent: 'general', confidence: 0 };
-  const x = hashVector(prompt);
-  const hidden = new Float64Array(brain.hiddenDim);
-  for (let h = 0; h < brain.hiddenDim; h++) {
+  if (numIntents === 0) return { intent: 'general', confidence: 0, topPredictions: [] };
+  const dim = brain.inputDim || INPUT_DIM;
+  const hiddenDim = brain.hiddenDim || HIDDEN_DIM;
+  const x = hashVector(prompt, dim, brain.synonyms);
+  const hidden = new Float64Array(hiddenDim);
+  for (let h = 0; h < hiddenDim; h++) {
     let sum = brain.b1[h] || 0;
-    const offset = h * brain.inputDim;
-    for (let i = 0; i < brain.inputDim; i++) {
+    const offset = h * dim;
+    for (let i = 0; i < dim; i++) {
       sum += (brain.W1[offset + i] || 0) * x[i];
     }
     hidden[h] = sum > 0 ? sum : 0;
@@ -447,20 +563,164 @@ function predictIntent(
   const logits = new Float64Array(numIntents);
   for (let o = 0; o < numIntents; o++) {
     let sum = brain.b2[o] || 0;
-    const offset = o * brain.hiddenDim;
-    for (let h = 0; h < brain.hiddenDim; h++) {
+    const offset = o * hiddenDim;
+    for (let h = 0; h < hiddenDim; h++) {
       sum += (brain.W2[offset + h] || 0) * hidden[h];
     }
     logits[o] = sum;
   }
   const probs = softmax(logits);
-  let bestIdx = 0;
-  for (let i = 1; i < probs.length; i++) {
-    if (probs[i] > probs[bestIdx]) bestIdx = i;
-  }
+  const ranked = Array.from(probs, (p, i) => ({
+    intent: brain.intents[i] || 'general',
+    prob: round4(p),
+  })).sort((a, b) => b.prob - a.prob);
+  const best = ranked[0] || { intent: 'general', prob: 0 };
   return {
-    intent: brain.intents[bestIdx] || 'general',
-    confidence: round4(probs[bestIdx] || 0),
+    intent: best.intent,
+    confidence: best.prob,
+    topPredictions: ranked.slice(0, 3),
+  };
+}
+
+/**
+ * Evaluates a trained ria brain against a labeled sample set to produce a pre-deploy
+ * accuracy, top-3 accuracy, macro-F1, and unknown-rate scorecard.
+ */
+export function evaluateRiaBrain(
+  brain: RiaBrainWeights | null,
+  samples: Array<Pick<RiaTrainingSample, 'intent' | 'prompt' | 'kind'>>
+): RiaBrainEvalMetrics {
+  const effective =
+    samples.length > 0
+      ? samples
+      : STARTER_TRAINING_CORPUS.map((s) => ({ intent: s.intent, prompt: s.prompt, kind: s.kind }));
+  if (!brain || effective.length === 0) {
+    return {
+      accuracy: 0,
+      top3Accuracy: 0,
+      macroF1: 0,
+      avgConfidence: 0,
+      unknownRate: 1,
+      totalSamples: effective.length,
+      perIntent: [],
+    };
+  }
+  let correct = 0;
+  let top3Correct = 0;
+  let confSum = 0;
+  let unknownCount = 0;
+  const stats = new Map<string, { tp: number; fp: number; fn: number; count: number }>();
+  const ensure = (intent: string) => {
+    let e = stats.get(intent);
+    if (!e) {
+      e = { tp: 0, fp: 0, fn: 0, count: 0 };
+      stats.set(intent, e);
+    }
+    return e;
+  };
+
+  for (const s of effective) {
+    const expected = (s.intent || 'general').trim().toLowerCase();
+    const pred = predictIntent(brain, `${s.prompt} ${s.kind || ''}`);
+    const expEntry = ensure(expected);
+    expEntry.count++;
+    confSum += pred.confidence;
+    if (pred.confidence < 0.28) unknownCount++;
+
+    if (pred.intent === expected) {
+      correct++;
+      expEntry.tp++;
+    } else {
+      expEntry.fn++;
+      ensure(pred.intent).fp++;
+    }
+    if (pred.topPredictions.some((t) => t.intent === expected)) {
+      top3Correct++;
+    }
+  }
+
+  const perIntent: RiaBrainEvalMetrics['perIntent'] = [];
+  let f1Sum = 0;
+  let f1Denom = 0;
+  for (const [intent, st] of stats.entries()) {
+    if (st.count === 0) continue;
+    const prec = st.tp + st.fp > 0 ? st.tp / (st.tp + st.fp) : 0;
+    const rec = st.tp + st.fn > 0 ? st.tp / (st.tp + st.fn) : 0;
+    const f1 = prec + rec > 0 ? (2 * prec * rec) / (prec + rec) : 0;
+    f1Sum += f1;
+    f1Denom++;
+    perIntent.push({
+      intent,
+      count: st.count,
+      correct: st.tp,
+      accuracy: round4(st.tp / st.count),
+    });
+  }
+  perIntent.sort((a, b) => a.accuracy - b.accuracy || b.count - a.count);
+
+  return {
+    accuracy: round4(correct / effective.length),
+    top3Accuracy: round4(top3Correct / effective.length),
+    macroF1: round4(f1Denom > 0 ? f1Sum / f1Denom : 0),
+    avgConfidence: round4(confSum / effective.length),
+    unknownRate: round4(unknownCount / effective.length),
+    totalSamples: effective.length,
+    perIntent,
+  };
+}
+
+/**
+ * Exports an Int8-quantized Hugging Face Hub package JSON ready for upload to
+ * repositories such as Olafenwa/ria-core-1 (dramatically smaller weights footprint).
+ */
+export function buildHuggingFaceInt8Package(brain: RiaBrainWeights): {
+  filename: string;
+  json: string;
+  originalBytes: number;
+  quantizedBytes: number;
+} {
+  const quantizeArray = (arr: number[]): { scale: number; data: number[] } => {
+    let maxAbs = 0;
+    for (let i = 0; i < arr.length; i++) {
+      const a = Math.abs(arr[i]);
+      if (a > maxAbs) maxAbs = a;
+    }
+    const scale = maxAbs > 0 ? maxAbs / 127 : 1;
+    return {
+      scale: Number(scale.toFixed(6)),
+      data: arr.map((v) => Math.max(-127, Math.min(127, Math.round(v / scale)))),
+    };
+  };
+
+  const originalBytes = new TextEncoder().encode(JSON.stringify(brain)).length;
+  const payload = {
+    format: 'ria-core-int8-v1',
+    model_id: `ria-core-v${brain.version}`,
+    architecture: brain.architecture,
+    optimizer: brain.optimizer || 'adam',
+    inputDim: brain.inputDim,
+    hiddenDim: brain.hiddenDim,
+    intents: brain.intents,
+    vocab: brain.vocab,
+    weightsInt8: {
+      W1: quantizeArray(brain.W1),
+      b1: quantizeArray(brain.b1),
+      W2: quantizeArray(brain.W2),
+      b2: quantizeArray(brain.b2),
+    },
+    ngrams: brain.ngrams,
+    trigrams: brain.trigrams,
+    dictionary: brain.dictionary,
+    synonyms: brain.synonyms,
+    knowledge: brain.knowledge,
+    trainingStats: brain.trainingStats,
+  };
+  const json = JSON.stringify(payload);
+  return {
+    filename: `ria-core-v${brain.version}-hf-int8.json`,
+    json,
+    originalBytes,
+    quantizedBytes: new TextEncoder().encode(json).length,
   };
 }
 
@@ -738,15 +998,25 @@ export async function inferWithRiaBrain(
 
   // 6. Fast cached MLP intent classification + vector similarity retrieval
   const contextualPrompt = buildContextualQuery(prompt, history);
-  const prediction = brain ? predictIntent(brain, contextualPrompt) : { intent: 'untrained', confidence: 0 };
-  thoughts.push(`MLP intent: "${prediction.intent}" (${(prediction.confidence * 100).toFixed(1)}%).`);
+  const prediction = brain
+    ? predictIntent(brain, contextualPrompt)
+    : { intent: 'untrained', confidence: 0, topPredictions: [] };
+  const top3Label = prediction.topPredictions
+    .slice(0, 3)
+    .map((p) => `${p.intent} ${(p.prob * 100).toFixed(0)}%`)
+    .join(', ');
+  thoughts.push(
+    `MLP intent: "${prediction.intent}" (${(prediction.confidence * 100).toFixed(1)}%)${top3Label ? ` · top: [${top3Label}]` : ''}.`
+  );
 
-  const qVec = hashVector(contextualPrompt);
-  const qTerms = new Set(tokenize(contextualPrompt));
+  const dim = brain?.inputDim || INPUT_DIM;
+  const qVec = hashVector(contextualPrompt, dim, brain?.synonyms);
+  const qTerms = new Set(expandWithSynonyms(tokenize(contextualPrompt), brain?.synonyms));
 
   const scoreCached = (dVec: Float32Array, dTokenSet: Set<string>): number => {
     let dot = 0;
-    for (let i = 0; i < INPUT_DIM; i++) dot += qVec[i] * dVec[i];
+    const len = Math.min(qVec.length, dVec.length);
+    for (let i = 0; i < len; i++) dot += qVec[i] * dVec[i];
     let hits = 0;
     qTerms.forEach((t) => {
       if (dTokenSet.has(t)) hits++;
@@ -770,7 +1040,7 @@ export async function inferWithRiaBrain(
   const bestMemory = personalMemories
     .map((m) => {
       const txt = `${m.title} ${m.content}`;
-      return { item: m, score: scoreCached(hashVector(txt), new Set(tokenize(txt))) };
+      return { item: m, score: scoreCached(hashVector(txt, dim, brain?.synonyms), new Set(tokenize(txt))) };
     })
     .sort((a, b) => b.score - a.score)[0];
 

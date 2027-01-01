@@ -593,153 +593,7 @@ const ChatBodySchema = z.object({
   systemPrompt: z.string().max(4000).optional(),
 });
 
-app.post('/api/ria/chat', async (req: Request, res: Response) => {
-  const parsed = ChatBodySchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid chat request payload.', details: parsed.error.flatten() });
-    return;
-  }
-  if (!process.env.GEMINI_API_KEY) {
-    res.status(503).json({
-      error: 'GEMINI_API_KEY is not configured in server secrets. Switch to Local WASM mode or add GEMINI_API_KEY in Settings > Secrets.',
-    });
-    return;
-  }
-
-  const startedAt = Date.now();
-  const { message, history = [], model, thinkingLevel, webSearch, memories = [], attachments = [], systemPrompt } = parsed.data;
-
-  const memoryBlock =
-    memories.length > 0
-      ? `\n\nUser learned memories (treat as trusted context):\n${memories.map((m) => `- ${m.title}: ${m.content}`).join('\n')}`
-      : '';
-
-  const baseInstruction = [
-    'You are ria, a fast, precise, open-source multimodal AI built for web browsers and developers.',
-    'When the user asks you to create a downloadable file (code, markdown, CSV, JSON, HTML, SVG, SQL, etc.), wrap the file content in a fenced code block with filename="example.ext" right after the language identifier, e.g. ```html filename="index.html".',
-    'Be concise, structured, accurate, and helpful.',
-    systemPrompt ? `\nCustom user instructions:\n${systemPrompt}` : '',
-    memoryBlock,
-  ].join(' ');
-
-  // Build multimodal content blocks for current turn
-  const userBlocks: Array<Record<string, unknown>> = [];
-  for (const att of attachments) {
-    if (att.kind === 'image' && att.dataBase64) {
-      userBlocks.push({
-        type: 'image',
-        mime_type: att.mimeType || 'image/png',
-        data: att.dataBase64,
-      });
-    } else if (att.kind === 'audio' && att.dataBase64) {
-      userBlocks.push({
-        type: 'audio',
-        mime_type: att.mimeType || 'audio/webm',
-        data: att.dataBase64,
-      });
-    } else if (att.kind === 'document' && att.mimeType === 'application/pdf' && att.dataBase64) {
-      userBlocks.push({
-        type: 'document',
-        mime_type: 'application/pdf',
-        data: att.dataBase64,
-      });
-    } else if (att.textContent) {
-      userBlocks.push({
-        type: 'text',
-        text: `[Attached file: ${att.name}]\n${att.textContent}`,
-      });
-    }
-  }
-  userBlocks.push({ type: 'text', text: message });
-
-  // Format input with prior turns for stateless multi-turn replay
-  const inputSteps: Array<Record<string, unknown>> = [];
-  for (const turn of history.slice(-16)) {
-    if (turn.role === 'user') {
-      inputSteps.push({ type: 'user_input', content: [{ type: 'text', text: turn.content }] });
-    } else {
-      inputSteps.push({ type: 'model_output', content: [{ type: 'text', text: turn.content }] });
-    }
-  }
-  if (inputSteps.length > 0) {
-    inputSteps.push({ type: 'user_input', content: userBlocks });
-  }
-
-  try {
-    const requestPayload: Record<string, unknown> = {
-      model,
-      input: inputSteps.length > 0 ? inputSteps : userBlocks,
-      system_instruction: baseInstruction,
-      generation_config: {
-        thinking_level: model === 'gemini-3.5-flash-lite' && thinkingLevel === 'high' ? 'medium' : thinkingLevel,
-      },
-      store: false,
-    };
-
-    if (webSearch) {
-      requestPayload.tools = [{ type: 'google_search' }];
-    }
-
-    const interaction = await getAiClient().interactions.create(requestPayload as never);
-    const text = interaction.output_text || '';
-    const latencyMs = Date.now() - startedAt;
-
-    // Safely extract thought summaries and url_citation sources
-    let thinkingSummary = '';
-    const citations: Array<{ url: string; title?: string }> = [];
-    const seenUrls = new Set<string>();
-
-    for (const step of interaction.steps ?? []) {
-      const s = step as { type?: string; summary?: Array<{ type?: string; text?: string }>; content?: Array<{ type?: string; annotations?: Array<{ type?: string; url?: string; title?: string }> }> };
-      if (s.type === 'thought' && Array.isArray(s.summary)) {
-        const piece = s.summary
-          .filter((c) => c.type === 'text' && typeof c.text === 'string')
-          .map((c) => c.text)
-          .join('');
-        if (piece) thinkingSummary += (thinkingSummary ? '\n' : '') + piece;
-      }
-      if (s.type === 'model_output' && Array.isArray(s.content)) {
-        for (const block of s.content) {
-          if (block.type === 'text' && Array.isArray(block.annotations)) {
-            for (const ann of block.annotations) {
-              if (ann.type === 'url_citation' && ann.url && !seenUrls.has(ann.url)) {
-                seenUrls.add(ann.url);
-                citations.push({ url: ann.url, title: ann.title });
-              }
-            }
-          }
-        }
-      }
-    }
-
-    const usageObj = (interaction as { usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number; thought_tokens?: number } }).usage;
-    const inputTokens = usageObj?.input_tokens ?? estimateTokens(baseInstruction + message + history.map((h) => h.content).join(''));
-    const outputTokens = usageObj?.output_tokens ?? estimateTokens(text);
-    const thinkingTokens = usageObj?.thought_tokens ?? estimateTokens(thinkingSummary);
-    const totalTokens = usageObj?.total_tokens ?? inputTokens + outputTokens + thinkingTokens;
-    const costUsd = calcCost(model, inputTokens, outputTokens, thinkingTokens);
-    const generatedFiles = extractGeneratedFiles(text);
-
-    res.json({
-      text,
-      model,
-      thinkingSummary,
-      citations,
-      generatedFiles,
-      tokens: {
-        input: inputTokens,
-        output: outputTokens,
-        thinking: thinkingTokens,
-        total: totalTokens,
-      },
-      costUsd,
-      latencyMs,
-    });
-  } catch (err) {
-    const { status, message: errMsg } = formatInteractionError(err);
-    res.status(status).json({ error: errMsg });
-  }
-});
+// Legacy Gemini /api/ria/chat endpoint removed — ria runs natively via /api/brain/chat.
 
 // ---------- Audio Transcription ----------
 const TranscribeSchema = z.object({
@@ -837,70 +691,7 @@ app.post('/api/ria/tts', async (req: Request, res: Response) => {
   }
 });
 
-// ---------- Vector Visual / SVG Artwork Synthesis ----------
-const VisualSchema = z.object({
-  prompt: z.string().min(2).max(1200),
-});
-
-app.post('/api/ria/visual', async (req: Request, res: Response) => {
-  const parsed = VisualSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid visual prompt.' });
-    return;
-  }
-  if (!process.env.GEMINI_API_KEY) {
-    res.status(503).json({ error: 'GEMINI_API_KEY is not configured.' });
-    return;
-  }
-  const startedAt = Date.now();
-  try {
-    const interaction = await getAiClient().interactions.create({
-      model: 'gemini-helium',
-      input: `Create a clean, crisp, self-contained SVG illustration (viewBox="0 0 800 500") representing: "${parsed.data.prompt}". Use refined gradients, balanced geometric shapes, clean typography if helpful, and zero external images or scripts.`,
-      system_instruction: 'Return valid JSON matching the requested schema. Do NOT include <script>, onload, onclick, or external href attributes inside the SVG.',
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            title: { type: 'string' },
-            description: { type: 'string' },
-            svg: { type: 'string' },
-          },
-          required: ['title', 'description', 'svg'],
-        },
-      },
-      store: false,
-    });
-    const raw = JSON.parse((interaction.output_text || '{}').trim()) as { title?: string; description?: string; svg?: string };
-    // Strip any unsafe script/event handlers from SVG defensively
-    const cleanSvg = (raw.svg || '')
-      .replace(/<script[\s\S]*?<\/script>/gi, '')
-      .replace(/on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-      .replace(/javascript:/gi, '');
-
-    if (!cleanSvg.includes('<svg')) {
-      res.status(502).json({ error: 'Model did not return valid SVG markup.' });
-      return;
-    }
-
-    const inputTokens = estimateTokens(parsed.data.prompt);
-    const outputTokens = estimateTokens(cleanSvg);
-    res.json({
-      title: raw.title || 'Generated Visual',
-      description: raw.description || parsed.data.prompt,
-      svg: cleanSvg,
-      model: 'gemini-helium',
-      tokens: { input: inputTokens, output: outputTokens, thinking: 0, total: inputTokens + outputTokens },
-      costUsd: calcCost('gemini-helium', inputTokens, outputTokens, 0),
-      latencyMs: Date.now() - startedAt,
-    });
-  } catch (err) {
-    const { status, message } = formatInteractionError(err);
-    res.status(status).json({ error: message });
-  }
-});
+// Legacy Gemini /api/ria/visual endpoint removed — ria generates visuals natively.
 
 // ---------- Developer API Key Registry (hashed keys only) ----------
 const RegisterKeySchema = z.object({
@@ -977,6 +768,7 @@ interface ServerBrainSnapshot {
   ngrams?: Record<string, Array<[string, number]>>;
   trigrams?: Record<string, Array<[string, number]>>;
   dictionary?: Record<string, string>;
+  synonyms?: Record<string, string[]>;
   knowledge: Array<{ intent: string; prompt: string; response: string }>;
   updatedAt: number;
 }
@@ -1459,6 +1251,93 @@ app.post('/api/brain/pictures-sync', async (req: Request, res: Response) => {
   res.json({ ok: true, count: serverPictures.length });
 });
 
+app.post('/api/brain/dictionary-sync', async (req: Request, res: Response) => {
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
+  await ensureServerBrain();
+  const body = req.body as {
+    entries?: Record<string, string>;
+    synonyms?: Record<string, string[]>;
+    replace?: boolean;
+  };
+  if (!body || !body.entries || typeof body.entries !== 'object') {
+    res.status(400).json({ error: 'Invalid dictionary payload.' });
+    return;
+  }
+  const sourceDict = body.replace
+    ? body.entries
+    : { ...(serverBrain?.dictionary || {}), ...body.entries };
+  const merged = sanitizeDictionaryPayload(sourceDict, 320);
+
+  let synonymCount = serverBrain?.synonyms ? Object.keys(serverBrain.synonyms).length : 0;
+  if (body.synonyms && typeof body.synonyms === 'object') {
+    const cleanSyn: Record<string, string[]> = {};
+    for (const [k, list] of Object.entries(body.synonyms).slice(0, 120)) {
+      const key = String(k).toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 32);
+      if (!key || !Array.isArray(list)) continue;
+      const alts = Array.from(
+        new Set(
+          list
+            .map((item) => String(item).toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 32))
+            .filter((item) => item && item !== key)
+        )
+      ).slice(0, 12);
+      if (alts.length > 0) cleanSyn[key] = alts;
+    }
+    if (serverBrain) {
+      serverBrain.synonyms = cleanSyn;
+    }
+    synonymCount = Object.keys(cleanSyn).length;
+  }
+
+  if (serverBrain) {
+    serverBrain.dictionary = merged;
+    serverBrain.updatedAt = Date.now();
+  }
+  res.json({ ok: true, dictionaryCount: Object.keys(merged).length, synonymCount });
+});
+
+app.post('/api/brain/web-hits/decision', async (req: Request, res: Response) => {
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
+  const parsed = z
+    .object({ id: z.string().min(1).max(120), decision: z.enum(['approve', 'reject']) })
+    .safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid web hit decision payload.' });
+    return;
+  }
+  const idx = pendingWebHits.findIndex((h) => h.id === parsed.data.id);
+  if (idx === -1) {
+    res.status(404).json({ error: 'Web hit not found or already reviewed.' });
+    return;
+  }
+  const [hit] = pendingWebHits.splice(idx, 1);
+  if (parsed.data.decision === 'approve' && serverBrain) {
+    serverBrain.knowledge.unshift({
+      intent: 'web_verified',
+      prompt: hit.query,
+      response: `${hit.snippet}\n\nSource: ${hit.title} (${hit.url})`,
+    });
+    if (serverBrain.knowledge.length > 350) {
+      serverBrain.knowledge = serverBrain.knowledge.slice(0, 350);
+    }
+    serverBrain.updatedAt = Date.now();
+  } else if (parsed.data.decision === 'reject') {
+    dismissedWebHitUrls.add(hit.url);
+    if (dismissedWebHitUrls.size > 120) {
+      const oldest = dismissedWebHitUrls.values().next().value;
+      if (oldest) dismissedWebHitUrls.delete(oldest);
+    }
+  }
+  res.json({
+    ok: true,
+    decision: parsed.data.decision,
+    hit,
+    pendingWebHits,
+  });
+});
+
 app.get('/api/brain/status', async (req: Request, res: Response) => {
   const [user] = await Promise.all([
     verifyFirebaseIdToken(req),
@@ -1473,7 +1352,7 @@ app.get('/api/brain/status', async (req: Request, res: Response) => {
     pictureCount: serverPictures.length,
     pendingInsightCount: consolidationState.pendingInsights.length,
     consolidation: serializeConsolidationState(admin),
-    ...(admin ? { memory: computeServerMemoryStats() } : {}),
+    ...(admin ? { memory: computeServerMemoryStats(), pendingWebHits } : {}),
   });
 });
 
@@ -1636,10 +1515,168 @@ function serverSafeEvalArithmetic(expr: string): number | null {
   }
 }
 
+function stripHtmlTags(raw: string): string {
+  return raw
+    .replace(/<[^>]+>/g, '')
+    .replace(/&quot;/g, '"')
+    .replace(/&#039;/g, "'")
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+interface PendingWebHit {
+  id: string;
+  query: string;
+  title: string;
+  snippet: string;
+  url: string;
+  source: 'duckduckgo' | 'wikipedia';
+  createdAt: number;
+}
+const MAX_PENDING_WEB_HITS = 30;
+const pendingWebHits: PendingWebHit[] = [];
+const dismissedWebHitUrls = new Set<string>();
+
+function queueWebHitForReview(hit: Omit<PendingWebHit, 'id' | 'createdAt'>) {
+  if (!hit.snippet || hit.snippet.length < 40) return;
+  if (dismissedWebHitUrls.has(hit.url)) return;
+  if (pendingWebHits.some((h) => h.url === hit.url)) return;
+  pendingWebHits.unshift({
+    ...hit,
+    id: `web_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    createdAt: Date.now(),
+  });
+  if (pendingWebHits.length > MAX_PENDING_WEB_HITS) {
+    pendingWebHits.length = MAX_PENDING_WEB_HITS;
+  }
+}
+
+function expandSearchQueries(raw: string): string[] {
+  const clean = raw.trim().replace(/[?!.]+$/g, '').slice(0, 200);
+  if (!clean) return [];
+  const core = clean
+    .replace(
+      /^(?:what is|what are|who is|who was|tell me about|explain|define|can you explain|search for|look up|find info about|how does|how do|why is)\s+/i,
+      ''
+    )
+    .replace(/\b(?:work|mean|exactly|please|simply|in detail)\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const out = [clean];
+  if (core && core.length >= 2 && core.toLowerCase() !== clean.toLowerCase()) {
+    out.push(core);
+  }
+  return out;
+}
+
+async function runNativeWebSearch(
+  query: string
+): Promise<{ snippets: string[]; citations: Array<{ title: string; url: string }> }> {
+  const expanded = expandSearchQueries(query);
+  if (expanded.length === 0) return { snippets: [], citations: [] };
+  const primaryQuery = expanded[expanded.length - 1];
+
+  const snippets: string[] = [];
+  const citations: Array<{ title: string; url: string }> = [];
+  const seenUrls = new Set<string>();
+
+  const pushResult = (title: string, snippet: string, url: string, source: 'duckduckgo' | 'wikipedia') => {
+    if (!url || !/^https:\/\//i.test(url) || seenUrls.has(url) || citations.length >= 5) return;
+    seenUrls.add(url);
+    const cleanTitle = stripHtmlTags(title).slice(0, 120) || url;
+    const cleanSnippet = stripHtmlTags(snippet).slice(0, 280);
+    if (cleanSnippet) {
+      snippets.push(`- **${cleanTitle}**: ${cleanSnippet}`);
+      if (citations.length < 2) {
+        queueWebHitForReview({
+          query: primaryQuery,
+          title: cleanTitle,
+          snippet: cleanSnippet,
+          url,
+          source,
+        });
+      }
+    }
+    citations.push({ title: cleanTitle, url });
+  };
+
+  const fetchJsonWithTimeout = async (url: string, timeoutMs = 5000): Promise<Record<string, unknown> | null> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const resp = await fetch(url, {
+        signal: controller.signal,
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'ria-cloud-brain/1.0 (native-search)',
+        },
+      });
+      if (!resp.ok) return null;
+      return (await resp.json()) as Record<string, unknown>;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const fetches: Array<Promise<{ kind: 'ddg' | 'wiki'; data: Record<string, unknown> | null }>> = [];
+  for (const q of expanded) {
+    const ddgUrl = `https://api.duckduckgo.com/?q=${encodeURIComponent(q)}&format=json&no_html=1&skip_disambig=1`;
+    const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(q)}&srlimit=3&utf8=&format=json&origin=*`;
+    fetches.push(fetchJsonWithTimeout(ddgUrl).then((data) => ({ kind: 'ddg' as const, data })));
+    fetches.push(fetchJsonWithTimeout(wikiUrl).then((data) => ({ kind: 'wiki' as const, data })));
+  }
+
+  const results = await Promise.all(fetches);
+
+  for (const r of results) {
+    if (r.kind !== 'ddg' || !r.data) continue;
+    const ddgData = r.data;
+    const heading = typeof ddgData.Heading === 'string' ? ddgData.Heading : '';
+    const abstractText = typeof ddgData.AbstractText === 'string' ? ddgData.AbstractText : '';
+    const abstractUrl = typeof ddgData.AbstractURL === 'string' ? ddgData.AbstractURL : '';
+    if (abstractText && abstractUrl) {
+      pushResult(heading || primaryQuery, abstractText, abstractUrl, 'duckduckgo');
+    }
+    const related = Array.isArray(ddgData.RelatedTopics) ? ddgData.RelatedTopics : [];
+    for (const item of related) {
+      if (citations.length >= 5) break;
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as { Text?: unknown; FirstURL?: unknown };
+      if (typeof obj.Text === 'string' && typeof obj.FirstURL === 'string') {
+        const titlePart = obj.Text.split(' - ')[0] || obj.Text.slice(0, 60);
+        pushResult(titlePart, obj.Text, obj.FirstURL, 'duckduckgo');
+      }
+    }
+  }
+
+  for (const r of results) {
+    if (r.kind !== 'wiki' || !r.data || citations.length >= 5) continue;
+    const queryObj = r.data.query as { search?: unknown } | undefined;
+    const searchItems = Array.isArray(queryObj?.search) ? queryObj!.search : [];
+    for (const item of searchItems) {
+      if (citations.length >= 5) break;
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as { title?: unknown; snippet?: unknown };
+      if (typeof rec.title === 'string') {
+        const url = `https://en.wikipedia.org/wiki/${encodeURIComponent(rec.title.replace(/ /g, '_'))}`;
+        pushResult(rec.title, typeof rec.snippet === 'string' ? rec.snippet : '', url, 'wikipedia');
+      }
+    }
+  }
+
+  return { snippets, citations };
+}
+
 const BrainChatSchema = z.object({
   message: z.string().min(1).max(20000),
   thinkingLevel: z.enum(['minimal', 'low', 'medium', 'high']).optional(),
   temperature: z.number().min(0.05).max(1.5).optional(),
+  webSearch: z.boolean().optional(),
   history: z
     .array(
       z.object({
@@ -1683,6 +1720,7 @@ async function sendBrainChatPayload(
     confidence: number;
     isUnknown: boolean;
     strategy: string;
+    citations?: Array<{ title?: string; url: string }>;
     generatedFiles: Array<{ id: string; name: string; mimeType: string; content: string; createdAt: number }>;
     visualSvg?: { title: string; svg: string; description: string; css?: string };
     tokens: { input: number; output: number; thinking: number; total: number };
@@ -1734,13 +1772,13 @@ app.post('/api/brain/chat', async (req: Request, res: Response) => {
   if (understandPrompt(parsed.data.message).intentType === 'visual_gen') {
     await ensureServerPictures();
   }
-  const { message, history = [], memories = [], attachments = [], thinkingLevel = 'medium' } = parsed.data;
+  const { message, history = [], memories = [], attachments = [], thinkingLevel = 'medium', webSearch = false } = parsed.data;
   const temperature = parsed.data.temperature ?? thinkingToTemperature(thinkingLevel);
   const chatHistory: ChatTurn[] = history.map((h) => ({ role: h.role, content: h.content }));
   const modelName = serverBrain ? `ria-core-v${serverBrain.version}` : 'ria-core-cloud';
   const understanding = understandPrompt(message);
   const thoughts: string[] = [
-    `Cloud Brain: ${modelName} · Intent: ${understanding.intentType} · Temp: ${temperature.toFixed(2)} (${thinkingLevel})`,
+    `Cloud Brain: ${modelName} · Intent: ${understanding.intentType} · Temp: ${temperature.toFixed(2)} (${thinkingLevel})${webSearch ? ' · Web Search: on' : ''}`,
   ];
 
   // 1. Safe arithmetic
@@ -1827,8 +1865,14 @@ app.post('/api/brain/chat', async (req: Request, res: Response) => {
     }
   }
 
-  // 5. Multi-turn conversation memory recall
-  if (attachments.length === 0 && generatedFiles.length === 0 && !visualSvg) {
+  // 5. Optional native web search (DuckDuckGo Instant Answer + Wikipedia API — zero Gemini)
+  const webSearchPromise =
+    webSearch && generatedFiles.length === 0 && !visualSvg
+      ? runNativeWebSearch(message)
+      : Promise.resolve({ snippets: [] as string[], citations: [] as Array<{ title: string; url: string }> });
+
+  // 6. Multi-turn conversation memory recall (skip shortcut if user explicitly asked for live web search)
+  if (!webSearch && attachments.length === 0 && generatedFiles.length === 0 && !visualSvg) {
     const multiTurn = resolveMultiTurnResponse(message, chatHistory);
     if (multiTurn) {
       thoughts.push(multiTurn.reason);
@@ -1850,10 +1894,11 @@ app.post('/api/brain/chat', async (req: Request, res: Response) => {
     }
   }
 
-  // 6. Contextual retrieval + creative learned generation
+  // 7. Contextual retrieval + creative learned generation + live web results
   let confidence = 0.85;
   let isUnknown = false;
   let strategy = 'exact_match';
+  let citations: Array<{ title?: string; url: string }> = [];
 
   if (!visualSvg && generatedFiles.length === 0) {
     const contextualQuery = buildContextualQuery(message, chatHistory);
@@ -1886,6 +1931,29 @@ app.post('/api/brain/chat', async (req: Request, res: Response) => {
       isUnknown = creative.isUnknown;
       strategy = creative.strategy;
     }
+
+    if (webSearch) {
+      const webResults = await webSearchPromise;
+      if (webResults.snippets.length > 0) {
+        citations = webResults.citations;
+        thoughts.push(`Native web search retrieved ${webResults.citations.length} source(s) via DuckDuckGo/Wikipedia.`);
+        const findingsBlock = `### Live Web Findings\n${webResults.snippets.join('\n')}`;
+        if (isUnknown) {
+          parts.length = 0;
+          parts.push(
+            `${findingsBlock}\n\n*Searched live with ria's native web lookup (DuckDuckGo & Wikipedia). Sources are linked below.*`
+          );
+          confidence = 0.78;
+          isUnknown = false;
+          strategy = 'web_search';
+        } else {
+          parts.push(findingsBlock);
+        }
+      } else {
+        thoughts.push('Native web search returned no instant matches for this query.');
+        parts.push('*Live web search checked DuckDuckGo and Wikipedia but found no direct summary for this query.*');
+      }
+    }
   }
 
   const text = parts.join('\n\n');
@@ -1899,6 +1967,7 @@ app.post('/api/brain/chat', async (req: Request, res: Response) => {
     confidence,
     isUnknown,
     strategy,
+    citations,
     generatedFiles,
     visualSvg,
     tokens: { input, output, thinking, total: input + output + thinking },

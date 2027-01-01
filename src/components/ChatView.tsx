@@ -18,7 +18,9 @@ import {
   MicOff,
   MoreVertical,
   Paperclip,
+  Pencil,
   Plus,
+  RotateCcw,
   Search,
   Send,
   Settings2,
@@ -370,8 +372,22 @@ export function ChatView({
   onRecordUsage,
 }: ChatViewProps) {
   const [input, setInput] = useState('');
-  const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel>('medium');
-  const [webSearch, setWebSearch] = useState(false);
+  const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel>(() => {
+    try {
+      const saved = localStorage.getItem('ria_thinking_level');
+      if (saved === 'minimal' || saved === 'low' || saved === 'medium' || saved === 'high') return saved;
+    } catch {
+      // Ignore storage errors
+    }
+    return 'medium';
+  });
+  const [webSearch, setWebSearch] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('ria_web_search') === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [systemPrompt, setSystemPrompt] = useState('');
   const [showSystemDrawer, setShowSystemDrawer] = useState(false);
   const [showChatsDrawer, setShowChatsDrawer] = useState(false);
@@ -393,6 +409,8 @@ export function ChatView({
   const [submittingFeedback, setSubmittingFeedback] = useState(false);
   const [chatSearch, setChatSearch] = useState('');
   const [previewFileId, setPreviewFileId] = useState<string | null>(null);
+  const [wakingStatus, setWakingStatus] = useState<string | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
   const [streamingDraft, setStreamingDraft] = useState<{
     prompt: string;
     text: string;
@@ -428,6 +446,29 @@ export function ChatView({
       // Ignore storage errors
     }
   }, [voiceAutoSend]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('ria_thinking_level', thinkingLevel);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [thinkingLevel]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('ria_web_search', String(webSearch));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [webSearch]);
+
+  // Keep ria strictly on its own brain (clear any stale external assist selection)
+  useEffect(() => {
+    if (selectedModelKey.startsWith('ext:')) {
+      onSelectModelKey('cloud:ria-core');
+    }
+  }, [selectedModelKey, onSelectModelKey]);
 
   useEffect(() => {
     if (!showHeaderMenu) return;
@@ -481,22 +522,18 @@ export function ChatView({
     triggerDownload(new Blob([lines.join('\n')], { type: 'text/markdown' }), `${slug}.md`);
   };
 
-  const isExternalAssist = mode === 'cloud' && selectedModelKey.startsWith('ext:');
-  const externalModelName = isExternalAssist ? selectedModelKey.slice(4) : 'gemini-helium';
   const localSelectedVersion = selectedModelKey.startsWith('local:')
     ? selectedModelKey.slice(6)
     : downloadedModels[0]?.version || null;
-  const isUsingCloudBrain = mode === 'cloud' && selectedModelKey === 'cloud:ria-core';
+  const isUsingCloudBrain = mode === 'cloud' && !selectedModelKey.startsWith('local:');
 
-  const activeLabel = isExternalAssist
-    ? externalModelName
-    : isUsingCloudBrain
-      ? brainManifest
-        ? `Cloud Brain (v${brainManifest.version})`
-        : 'Cloud Brain (ria-core)'
-      : localSelectedVersion
-        ? `ria-core v${localSelectedVersion} (Local)`
-        : 'ria-core (Local)';
+  const activeLabel = isUsingCloudBrain
+    ? brainManifest
+      ? `Cloud Brain (v${brainManifest.version})`
+      : 'Cloud Brain (ria-core)'
+    : localSelectedVersion
+      ? `ria-core v${localSelectedVersion} (Local)`
+      : 'ria-core (Local)';
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -832,21 +869,19 @@ export function ChatView({
     setVisualMode(false);
     setIsGeneratingVisual(true);
     const convId = activeConversationId || generateSafeId('conv');
-    const useNative = !isExternalAssist || !navigator.onLine;
-    const activeModelName = useNative
-      ? localSelectedVersion && !isUsingCloudBrain
+    const activeModelName =
+      localSelectedVersion && !isUsingCloudBrain
         ? `ria-core-v${localSelectedVersion}`
         : brainManifest
           ? `ria-core-v${brainManifest.version}`
-          : 'ria-core-cloud'
-      : externalModelName;
+          : 'ria-core-cloud';
     const userMsg: MessageItem = {
       id: generateSafeId('msg'),
       conversationId: convId,
       role: 'user',
       content: `Create visual: ${prompt}`,
       model: activeModelName,
-      mode: useNative ? (mode === 'local' ? 'local' : 'cloud') : 'cloud',
+      mode: mode === 'local' ? 'local' : 'cloud',
       tokens: { input: estimateTokenCount(prompt), output: 0, thinking: 0, total: estimateTokenCount(prompt) },
       costUsd: 0,
       latencyMs: 0,
@@ -855,110 +890,57 @@ export function ChatView({
     setInput('');
 
     try {
-      if (useNative) {
-        const started = performance.now();
-        const localPics =
-          mode === 'local' && localSelectedVersion
-            ? await onLoadLocalPictures(localSelectedVersion)
-            : [];
-        const pool = localPics.length > 0 ? localPics : pictureSamples;
-        const matched = matchTrainedPicture(prompt, pool);
-        const svg = matched || synthesizeProceduralSvg(prompt);
-        const latencyMs = Math.max(2, Math.round(performance.now() - started));
-        const text = matched
-          ? `Found trained visual **${svg.title}**. Download it as SVG, PNG, or copy its CSS below.`
-          : `Created vector visual **${svg.title}** directly with ria-core. Download it as SVG, PNG, or copy its CSS below.`;
-        const outputTokens = estimateTokenCount(text);
-        const assistantMsg: MessageItem = {
-          id: generateSafeId('msg'),
-          conversationId: convId,
-          role: 'assistant',
-          content: text,
-          model: activeModelName,
-          mode: mode === 'local' ? 'local' : 'cloud',
-          thinkingSummary: matched
-            ? `Matched trained picture "${matched.title}" from ${localPics.length > 0 ? 'offline IndexedDB bundle' : 'cloud picture collection'}.`
-            : `No trained picture matched; synthesized procedural SVG fallback natively using ria-core.`,
-          visualSvg: svg,
-          tokens: {
-            input: userMsg.tokens.input,
-            output: outputTokens,
-            thinking: 8,
-            total: userMsg.tokens.input + outputTokens + 8,
-          },
-          costUsd: 0,
-          latencyMs,
-          createdAt: Date.now() + 1,
-        };
-        await onAppendMessages(convId, [userMsg, assistantMsg], prompt.slice(0, 48), activeModelName, thinkingLevel);
-        await onSaveGeneratedFile({
-          id: generateSafeId('file'),
-          name: `${(svg.title || 'ria_visual').toLowerCase().replace(/[^a-z0-9]+/g, '_')}.svg`,
-          mimeType: 'image/svg+xml',
-          content: svg.svg,
-          createdAt: Date.now(),
-        });
-        await onRecordUsage({
-          source: 'image',
-          model: activeModelName,
-          inputTokens: assistantMsg.tokens.input,
-          outputTokens: assistantMsg.tokens.output,
-          thinkingTokens: assistantMsg.tokens.thinking,
-          totalTokens: assistantMsg.tokens.total,
-          costUsd: 0,
-          latencyMs,
-          status: 'ok',
-        });
-        return;
-      }
-
-      const res = await fetch('/api/ria/visual', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt }),
-      });
-      const data = (await res.json()) as {
-        title?: string;
-        description?: string;
-        svg?: string;
-        model?: string;
-        tokens?: { input: number; output: number; thinking: number; total: number };
-        costUsd?: number;
-        latencyMs?: number;
-        error?: string;
-      };
-      if (!res.ok || !data.svg) throw new Error(data.error || 'Visual creation failed');
-
+      const started = performance.now();
+      const localPics =
+        mode === 'local' && localSelectedVersion
+          ? await onLoadLocalPictures(localSelectedVersion)
+          : [];
+      const pool = localPics.length > 0 ? localPics : pictureSamples;
+      const matched = matchTrainedPicture(prompt, pool);
+      const svg = matched || synthesizeProceduralSvg(prompt);
+      const latencyMs = Math.max(2, Math.round(performance.now() - started));
+      const text = matched
+        ? `Found trained visual **${svg.title}**. Download it as SVG, PNG, or copy its CSS below.`
+        : `Created vector visual **${svg.title}** directly with ria-core. Download it as SVG, PNG, or copy its CSS below.`;
+      const outputTokens = estimateTokenCount(text);
       const assistantMsg: MessageItem = {
         id: generateSafeId('msg'),
         conversationId: convId,
         role: 'assistant',
-        content: `Created vector visual **${data.title}** (${data.description}). Download it as SVG or high-resolution PNG below.`,
-        model: data.model || 'gemini-helium',
-        mode: 'cloud',
-        visualSvg: { title: data.title || 'Visual', svg: data.svg, description: data.description || '' },
-        tokens: data.tokens || { input: 20, output: 180, thinking: 0, total: 200 },
-        costUsd: data.costUsd || 0,
-        latencyMs: data.latencyMs || 0,
+        content: text,
+        model: activeModelName,
+        mode: mode === 'local' ? 'local' : 'cloud',
+        thinkingSummary: matched
+          ? `Matched trained picture "${matched.title}" from ${localPics.length > 0 ? 'offline IndexedDB bundle' : 'cloud picture collection'}.`
+          : `No trained picture matched; synthesized procedural SVG fallback natively using ria-core.`,
+        visualSvg: svg,
+        tokens: {
+          input: userMsg.tokens.input,
+          output: outputTokens,
+          thinking: 8,
+          total: userMsg.tokens.input + outputTokens + 8,
+        },
+        costUsd: 0,
+        latencyMs,
         createdAt: Date.now() + 1,
       };
-      await onAppendMessages(convId, [userMsg, assistantMsg], prompt.slice(0, 48), data.model || externalModelName, thinkingLevel);
+      await onAppendMessages(convId, [userMsg, assistantMsg], prompt.slice(0, 48), activeModelName, thinkingLevel);
       await onSaveGeneratedFile({
         id: generateSafeId('file'),
-        name: `${(data.title || 'ria_visual').toLowerCase().replace(/[^a-z0-9]+/g, '_')}.svg`,
+        name: `${(svg.title || 'ria_visual').toLowerCase().replace(/[^a-z0-9]+/g, '_')}.svg`,
         mimeType: 'image/svg+xml',
-        content: data.svg,
+        content: svg.svg,
         createdAt: Date.now(),
       });
       await onRecordUsage({
         source: 'image',
-        model: data.model || 'gemini-helium',
+        model: activeModelName,
         inputTokens: assistantMsg.tokens.input,
         outputTokens: assistantMsg.tokens.output,
-        thinkingTokens: 0,
+        thinkingTokens: assistantMsg.tokens.thinking,
         totalTokens: assistantMsg.tokens.total,
-        costUsd: assistantMsg.costUsd,
-        latencyMs: assistantMsg.latencyMs,
+        costUsd: 0,
+        latencyMs,
         status: 'ok',
       });
     } catch (err) {
@@ -997,17 +979,15 @@ export function ChatView({
       content: m.content.slice(0, 1200),
     }));
 
-    const runCloudBrain = mode === 'cloud' && selectedModelKey === 'cloud:ria-core' && navigator.onLine;
-    const runLocalModel = mode === 'local' || selectedModelKey.startsWith('local:') || !navigator.onLine;
+    const runCloudBrain = mode === 'cloud' && !selectedModelKey.startsWith('local:') && navigator.onLine;
+    const runLocalModel = !runCloudBrain;
     const activeModelName = runCloudBrain
       ? brainManifest
         ? `ria-core-v${brainManifest.version}`
         : 'ria-core-cloud'
-      : runLocalModel
-        ? localSelectedVersion
-          ? `ria-core-v${localSelectedVersion}`
-          : 'ria-core-local'
-        : externalModelName;
+      : localSelectedVersion
+        ? `ria-core-v${localSelectedVersion}`
+        : 'ria-core-local';
 
     const userMsg: MessageItem = {
       id: generateSafeId('msg'),
@@ -1024,33 +1004,68 @@ export function ChatView({
     };
 
     try {
-      // 1. Lightweight Cloud Brain (SSE token-by-token streaming with JSON fallback)
+      // 1. Lightweight Cloud Brain (SSE token-by-token streaming with wake-up auto-retry & Stop support)
       if (runCloudBrain) {
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+        setWakingStatus(null);
         setStreamingDraft({ prompt: userMsg.content, text: '', model: activeModelName });
-        const res = await fetch('/api/brain/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            message: userMsg.content,
-            history: historyPayload,
-            memories: memoryPayload,
-            thinkingLevel,
-            stream: true,
-            attachments: currentAttachments.map((a) => ({
-              name: a.name,
-              mimeType: a.mimeType,
-              size: a.size,
-              kind: a.kind,
-              textContent: a.textContent,
-              imageAnalysis: a.imageAnalysis,
-            })),
-          }),
+
+        const bodyJson = JSON.stringify({
+          message: userMsg.content,
+          history: historyPayload,
+          memories: memoryPayload,
+          thinkingLevel,
+          webSearch,
+          stream: true,
+          attachments: currentAttachments.map((a) => ({
+            name: a.name,
+            mimeType: a.mimeType,
+            size: a.size,
+            kind: a.kind,
+            textContent: a.textContent,
+            imageAnalysis: a.imageAnalysis,
+          })),
         });
+
+        let res: Response | null = null;
+        const maxAttempts = 3;
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+          try {
+            res = await fetch('/api/brain/chat', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: bodyJson,
+              signal: controller.signal,
+            });
+            if (
+              attempt < maxAttempts &&
+              (res.status === 502 || res.status === 503 || res.status === 504)
+            ) {
+              setWakingStatus(`Backend is waking up (attempt ${attempt + 1}/${maxAttempts}) — retrying automatically...`);
+              await new Promise((resolve) => setTimeout(resolve, 4500));
+              if (controller.signal.aborted) break;
+              continue;
+            }
+            break;
+          } catch (fetchErr) {
+            if (controller.signal.aborted) throw fetchErr;
+            if (attempt < maxAttempts) {
+              setWakingStatus(`Reconnecting to backend (attempt ${attempt + 1}/${maxAttempts})...`);
+              await new Promise((resolve) => setTimeout(resolve, 4000));
+              continue;
+            }
+            throw fetchErr;
+          }
+        }
+        setWakingStatus(null);
+        if (!res) throw new Error('Request cancelled.');
 
         type CloudBrainResp = {
           text?: string;
           model?: string;
           thinkingSummary?: string;
+          citations?: Array<{ url: string; title?: string }>;
           visualSvg?: { title: string; svg: string; description: string; css?: string };
           generatedFiles?: Array<{ id?: string; name: string; mimeType: string; content: string; createdAt?: number }>;
           confidence?: number;
@@ -1063,40 +1078,52 @@ export function ChatView({
 
         if (!res.ok) {
           const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errBody.error || `Cloud brain failed (HTTP ${res.status})`);
+          const wakeHint = res.status === 502 || res.status === 503 || res.status === 504
+            ? ' The backend may still be waking up (~50s on Render Free) — please retry in a moment.'
+            : '';
+          throw new Error((errBody.error || `Cloud brain failed (HTTP ${res.status})`) + wakeHint);
         }
 
         let data: CloudBrainResp = {};
+        let streamedText = '';
         const ctype = res.headers.get('content-type') || '';
         if (ctype.includes('text/event-stream') && res.body) {
           const reader = res.body.getReader();
           const decoder = new TextDecoder();
           let buffer = '';
-          let streamedText = '';
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            const blocks = buffer.split('\n\n');
-            buffer = blocks.pop() || '';
-            for (const block of blocks) {
-              const line = block
-                .split('\n')
-                .find((l) => l.startsWith('data:'));
-              if (!line) continue;
-              const rawJson = line.slice(5).trim();
-              if (!rawJson) continue;
-              try {
-                const evt = JSON.parse(rawJson) as CloudBrainResp & { type?: string };
-                if (evt.type === 'delta' && evt.text) {
-                  streamedText += evt.text;
-                  setStreamingDraft({ prompt: userMsg.content, text: streamedText, model: activeModelName });
-                } else if (evt.type === 'done') {
-                  data = evt;
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+              const blocks = buffer.split('\n\n');
+              buffer = blocks.pop() || '';
+              for (const block of blocks) {
+                const line = block
+                  .split('\n')
+                  .find((l) => l.startsWith('data:'));
+                if (!line) continue;
+                const rawJson = line.slice(5).trim();
+                if (!rawJson) continue;
+                try {
+                  const evt = JSON.parse(rawJson) as CloudBrainResp & { type?: string };
+                  if (evt.type === 'delta' && evt.text) {
+                    streamedText += evt.text;
+                    setStreamingDraft({ prompt: userMsg.content, text: streamedText, model: activeModelName });
+                  } else if (evt.type === 'done') {
+                    data = evt;
+                  }
+                } catch {
+                  // Skip malformed SSE frame
                 }
-              } catch {
-                // Skip malformed SSE frame
               }
+            }
+          } catch (readErr) {
+            if (!controller.signal.aborted) throw readErr;
+            if (streamedText.trim()) {
+              data.text = `${streamedText}\n\n*(Stopped)*`;
+            } else {
+              throw readErr;
             }
           }
           if (!data.text && streamedText) data.text = streamedText;
@@ -1104,6 +1131,7 @@ export function ChatView({
           data = (await res.json()) as CloudBrainResp;
         }
 
+        abortControllerRef.current = null;
         setStreamingDraft(null);
         const cloudFiles: GeneratedFile[] = (data.generatedFiles || []).map((f) => ({
           id: f.id || generateSafeId('file'),
@@ -1123,6 +1151,7 @@ export function ChatView({
           model: data.model || activeModelName,
           mode: 'cloud',
           thinkingSummary: data.thinkingSummary,
+          citations: data.citations && data.citations.length > 0 ? data.citations : undefined,
           visualSvg: data.visualSvg,
           generatedFiles: cloudFiles.length > 0 ? cloudFiles : undefined,
           tokens: data.tokens || { input: userMsg.tokens.input, output: 10, thinking: 0, total: userMsg.tokens.input + 10 },
@@ -1227,92 +1256,29 @@ export function ChatView({
       }
 
       // 3. Optional External Web Assist (Gemini)
-      const res = await fetch('/api/ria/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: userMsg.content,
-          history: historyPayload,
-          model: externalModelName,
-          thinkingLevel,
-          webSearch,
-          memories: memoryPayload,
-          attachments: currentAttachments.map((a) => ({
-            name: a.name,
-            mimeType: a.mimeType,
-            kind: a.kind,
-            dataBase64: a.dataBase64,
-            textContent: a.textContent,
-          })),
-          systemPrompt: systemPrompt || undefined,
-        }),
-      });
-      const data = (await res.json()) as {
-        text?: string;
-        model?: string;
-        thinkingSummary?: string;
-        citations?: Array<{ url: string; title?: string }>;
-        generatedFiles?: Array<{ name: string; mimeType: string; content: string }>;
-        tokens?: { input: number; output: number; thinking: number; total: number };
-        costUsd?: number;
-        latencyMs?: number;
-        error?: string;
-      };
-      if (!res.ok) throw new Error(data.error || `Request failed (HTTP ${res.status})`);
-
-      const filesWithIds: GeneratedFile[] = (data.generatedFiles || []).map((f) => ({
-        id: generateSafeId('file'),
-        name: f.name,
-        mimeType: f.mimeType,
-        content: f.content,
-        createdAt: Date.now(),
-      }));
-      for (const f of filesWithIds) {
-        await onSaveGeneratedFile(f);
-      }
-
-      const assistantMsg: MessageItem = {
-        id: generateSafeId('msg'),
-        conversationId: convId,
-        role: 'assistant',
-        content: data.text || '(No text returned)',
-        model: data.model || externalModelName,
-        mode: 'cloud',
-        thinkingSummary: data.thinkingSummary || undefined,
-        citations: data.citations || [],
-        generatedFiles: filesWithIds,
-        tokens: data.tokens || { input: 0, output: 0, thinking: 0, total: 0 },
-        costUsd: data.costUsd || 0,
-        latencyMs: data.latencyMs || 0,
-        createdAt: Date.now() + 1,
-      };
-      await onAppendMessages(convId, [userMsg, assistantMsg], userMsg.content.slice(0, 48), assistantMsg.model, thinkingLevel);
-      await onRecordUsage({
-        source: 'chat',
-        model: assistantMsg.model,
-        inputTokens: assistantMsg.tokens.input,
-        outputTokens: assistantMsg.tokens.output,
-        thinkingTokens: assistantMsg.tokens.thinking,
-        totalTokens: assistantMsg.tokens.total,
-        costUsd: assistantMsg.costUsd,
-        latencyMs: assistantMsg.latencyMs,
-        status: 'ok',
-      });
+      // No external Gemini assist fallback — ria strictly uses its own Cloud Brain or local Offline model.
+      throw new Error('Could not reach ria Cloud Brain. Switch to Offline mode or retry in a moment.');
     } catch (err) {
-      const errText = err instanceof Error ? err.message : 'Unable to reach ria backend.';
-      setNotice(errText);
-      await onRecordUsage({
-        source: 'chat',
-        model: activeModelName,
-        inputTokens: userMsg.tokens.input,
-        outputTokens: 0,
-        thinkingTokens: 0,
-        totalTokens: userMsg.tokens.input,
-        costUsd: 0,
-        latencyMs: 0,
-        status: 'error',
-      });
+      if (abortControllerRef.current?.signal.aborted) {
+        setNotice('Generation stopped.');
+      } else {
+        const errText = err instanceof Error ? err.message : 'Unable to reach ria backend.';
+        setNotice(errText);
+        await onRecordUsage({
+          source: 'chat',
+          model: activeModelName,
+          inputTokens: userMsg.tokens.input,
+          outputTokens: 0,
+          thinkingTokens: 0,
+          totalTokens: userMsg.tokens.input,
+          costUsd: 0,
+          latencyMs: 0,
+          status: 'error',
+        });
+      }
     } finally {
+      abortControllerRef.current = null;
+      setWakingStatus(null);
       setStreamingDraft(null);
       setIsSending(false);
     }
@@ -1474,7 +1440,7 @@ export function ChatView({
               </button>
             )}
 
-            {isExternalAssist && (
+            {mode === 'cloud' && (
               <button
                 type="button"
                 onClick={() => setWebSearch((v) => !v)}
@@ -1483,6 +1449,7 @@ export function ChatView({
                     ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300'
                     : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                 }`}
+                title="Search live with DuckDuckGo and Wikipedia (native, no external AI)"
               >
                 <Globe className="w-3.5 h-3.5" />
                 Web Search
@@ -1572,10 +1539,6 @@ export function ChatView({
                           ))}
                         </optgroup>
                       )}
-                      <optgroup label="External Assist (Optional)">
-                        <option value="ext:gemini-helium">Web Assist (Helium)</option>
-                        <option value="ext:gemini-3.5-flash-lite">Web Assist (Flash Lite)</option>
-                      </optgroup>
                     </select>
                   </div>
 
@@ -1673,9 +1636,7 @@ export function ChatView({
                       ? localSelectedVersion
                         ? `Offline mode using ${activeLabel} from IndexedDB. Remembers facts across turns in each chat.`
                         : 'No offline model downloaded yet. Visit Source & Offline to download ria-core, or switch to Cloud Brain.'
-                      : isExternalAssist
-                        ? 'External web assist is selected. Switch back to Cloud Brain or a downloaded ria-core model anytime.'
-                        : `Running lightweight on ${activeLabel} with zero browser model download. Multi-turn chat memory is active.`}
+                      : `Running natively on ${activeLabel} with zero external AI assistance. Toggle Web Search above for live DuckDuckGo & Wikipedia lookups.`}
                   </p>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 w-full max-w-xl text-left pt-2">
@@ -1723,6 +1684,20 @@ export function ChatView({
                         </div>
                       )}
                       <div className="whitespace-pre-wrap leading-relaxed">{msg.content}</div>
+                      <div className="flex justify-end pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setInput(msg.content);
+                            setNotice('Loaded prompt into composer — edit and press Send.');
+                          }}
+                          className="inline-flex items-center gap-1 text-[11px] text-blue-100/80 hover:text-white transition-colors"
+                          title="Edit and resend this message"
+                        >
+                          <Pencil className="w-3 h-3" />
+                          Edit
+                        </button>
+                      </div>
                     </div>
                   ) : (
                     <div className="space-y-2.5">
@@ -1750,6 +1725,20 @@ export function ChatView({
                             title={playingMsgId === msg.id ? 'Stop audio' : 'Read aloud'}
                           >
                             {playingMsgId === msg.id ? <Square className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isSending}
+                            onClick={() => {
+                              const prevUser = [...messages.slice(0, msgIdx)].reverse().find((m) => m.role === 'user');
+                              if (prevUser?.content) {
+                                void handleSubmit(undefined, prevUser.content);
+                              }
+                            }}
+                            className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 hover:text-blue-600 dark:hover:text-blue-400 transition-colors disabled:opacity-40"
+                            title="Regenerate response"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
                           </button>
                           <button
                             type="button"
@@ -2016,11 +2005,7 @@ export function ChatView({
                 <Loader2 className="w-4 h-4 animate-spin text-blue-600" />
                 <span>
                   {isGeneratingVisual
-                    ? isExternalAssist
-                      ? 'Synthesizing external vector visual...'
-                      : 'Synthesizing SVG with ria-core...'
-                    : isExternalAssist
-                      ? 'Calling optional external assist...'
+                    ? 'Synthesizing SVG with ria-core...'
                     : `Running ${activeLabel}...`}
                 </span>
               </div>
@@ -2032,6 +2017,12 @@ export function ChatView({
         {/* Composer */}
         <div className="border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1623] px-4 md:px-6 py-3.5">
           <div className="max-w-3xl mx-auto space-y-2.5">
+            {wakingStatus && (
+              <div className="flex items-center gap-2 px-3 py-2 text-xs text-blue-800 dark:text-blue-200 bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800 rounded-lg">
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                <span>{wakingStatus}</span>
+              </div>
+            )}
             {notice && (
               <div className="flex items-center justify-between gap-3 px-3 py-2 text-xs text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-lg">
                 <span>{notice}</span>
@@ -2181,14 +2172,26 @@ export function ChatView({
                   </button>
                 </div>
 
-                <button
-                  type="submit"
-                  disabled={isSending || (!input.trim() && attachments.length === 0)}
-                  className="h-8 px-4 flex items-center gap-1.5 text-xs font-medium bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg transition-colors whitespace-nowrap"
-                >
-                  <Send className="w-3.5 h-3.5" />
-                  Send
-                </button>
+                {isSending ? (
+                  <button
+                    type="button"
+                    onClick={() => abortControllerRef.current?.abort()}
+                    className="h-8 px-4 flex items-center gap-1.5 text-xs font-medium bg-rose-600 hover:bg-rose-700 text-white rounded-lg transition-colors whitespace-nowrap"
+                    title="Stop streaming response"
+                  >
+                    <Square className="w-3.5 h-3.5" />
+                    Stop
+                  </button>
+                ) : (
+                  <button
+                    type="submit"
+                    disabled={!input.trim() && attachments.length === 0}
+                    className="h-8 px-4 flex items-center gap-1.5 text-xs font-medium bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg transition-colors whitespace-nowrap"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    Send
+                  </button>
+                )}
               </div>
             </form>
           </div>

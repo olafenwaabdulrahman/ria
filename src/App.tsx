@@ -75,6 +75,7 @@ import type {
   MemoryEntry,
   MessageItem,
   PendingInsightItem,
+  PendingWebHitItem,
   PlanId,
   RiaBrainManifest,
   RiaPictureSample,
@@ -119,6 +120,35 @@ function WorkspaceApp() {
     trigramKeys: number;
     dictionaryCount: number;
   } | null>(null);
+  const [pendingWebHits, setPendingWebHits] = useState<PendingWebHitItem[]>([]);
+  const [customDictionary, setCustomDictionary] = useState<Record<string, string>>(() => {
+    try {
+      const raw = localStorage.getItem('ria_admin_custom_dict');
+      if (raw) {
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, string>;
+        }
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return {};
+  });
+  const [synonyms, setSynonyms] = useState<Record<string, string[]>>(() => {
+    try {
+      const raw = localStorage.getItem('ria_admin_synonyms');
+      if (raw) {
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, string[]>;
+        }
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return {};
+  });
 
   const authFetch = async (url: string, init: RequestInit = {}): Promise<Response> => {
     const headers = new Headers(init.headers);
@@ -286,6 +316,8 @@ function WorkspaceApp() {
         } catch {
           parsedLoss = [];
         }
+        const rawBackend = typeof md.storageBackend === 'string' ? md.storageBackend : undefined;
+        const rawWeightsUrl = typeof md.weightsUrl === 'string' && md.weightsUrl.trim() ? md.weightsUrl.trim() : undefined;
         const parsed: RiaBrainManifest = {
           version: String(md.version || '1.0.0'),
           architecture: String(md.architecture || 'ria-core'),
@@ -300,6 +332,8 @@ function WorkspaceApp() {
           trainedBy: String(md.trainedBy || ''),
           isPublic: Boolean(md.isPublic),
           notes: String(md.notes || ''),
+          storageBackend: rawBackend as RiaBrainManifest['storageBackend'],
+          weightsUrl: rawWeightsUrl,
           updatedAt: toMillis(md.updatedAt),
         };
         if (d.id === 'global') {
@@ -1416,6 +1450,8 @@ function WorkspaceApp() {
       version: opts.version,
       epochs: opts.epochs,
       learningRate: opts.learningRate,
+      customDictionary,
+      synonyms,
       onProgress: opts.onProgress,
     });
 
@@ -1511,6 +1547,52 @@ function WorkspaceApp() {
     }
 
     return deployed;
+  };
+
+  const handleSaveStorageSettings = async (
+    storageBackend: NonNullable<RiaBrainManifest['storageBackend']>,
+    weightsUrl?: string
+  ) => {
+    const cleanUrl = weightsUrl?.trim().slice(0, 500) || '';
+    try {
+      localStorage.setItem('ria_admin_storage_backend', storageBackend);
+      localStorage.setItem('ria_admin_weights_url', cleanUrl);
+    } catch {
+      // Ignore storage errors
+    }
+    if (!user || !isAdmin) {
+      throw new Error('Only the verified Admin can save global weight storage settings.');
+    }
+    const patch: Record<string, unknown> = {
+      storageBackend,
+      updatedAt: serverTimestamp(),
+    };
+    if (cleanUrl) {
+      patch.weightsUrl = cleanUrl;
+    }
+    try {
+      await updateDoc(doc(db, 'riaBrain', 'global'), patch);
+      setBrainManifest((prev) =>
+        prev
+          ? {
+              ...prev,
+              storageBackend,
+              weightsUrl: cleanUrl || undefined,
+              updatedAt: Date.now(),
+            }
+          : prev
+      );
+      setAvailableModels((prev) =>
+        prev.map((m) =>
+          brainManifest && m.version === brainManifest.version
+            ? { ...m, storageBackend, weightsUrl: cleanUrl || undefined }
+            : m
+        )
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'riaBrain/global');
+      throw err;
+    }
   };
 
   const handleDownloadModel = async (target: RiaBrainManifest) => {
@@ -1613,9 +1695,11 @@ function WorkspaceApp() {
     const data = (await res.json()) as {
       consolidation?: Parameters<typeof applyConsolidationPayload>[0];
       memory?: typeof serverMemory;
+      pendingWebHits?: PendingWebHitItem[];
     };
     applyConsolidationPayload(data.consolidation);
     if (data.memory) setServerMemory(data.memory);
+    if (Array.isArray(data.pendingWebHits)) setPendingWebHits(data.pendingWebHits);
   };
 
   const handleRunConsolidation = async (): Promise<{ message: string; ok: boolean }> => {
@@ -1691,6 +1775,67 @@ function WorkspaceApp() {
         intent: insight.modality === 'image' ? 'visual_reflection' : 'self_reflection',
         prompt: insight.prompt,
         response: insight.response,
+        source: 'admin',
+      });
+    }
+  };
+
+  const handleSaveCustomDictionary = async (
+    nextEntries: Record<string, string>,
+    nextSynonyms: Record<string, string[]>
+  ): Promise<{ ok: boolean; message: string }> => {
+    setCustomDictionary(nextEntries);
+    setSynonyms(nextSynonyms);
+    try {
+      localStorage.setItem('ria_admin_custom_dict', JSON.stringify(nextEntries));
+      localStorage.setItem('ria_admin_synonyms', JSON.stringify(nextSynonyms));
+    } catch {
+      // Ignore storage errors
+    }
+    if (!isAdmin) {
+      return { ok: true, message: 'Saved locally in browser.' };
+    }
+    const res = await authFetch('/api/brain/dictionary-sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ entries: nextEntries, synonyms: nextSynonyms }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      error?: string;
+      dictionaryCount?: number;
+      synonymCount?: number;
+    };
+    if (!res.ok) {
+      return { ok: false, message: data.error || 'Saved locally, but Cloud Brain sync failed.' };
+    }
+    return {
+      ok: true,
+      message: `Saved ${Object.keys(nextEntries).length} custom word(s) & ${Object.keys(nextSynonyms).length} synonym group(s) — synced (${data.dictionaryCount ?? 0} total dict on server).`,
+    };
+  };
+
+  const handleDecideWebHit = async (hit: PendingWebHitItem, decision: 'approve' | 'reject') => {
+    const res = await authFetch('/api/brain/web-hits/decision', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: hit.id, decision }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      error?: string;
+      pendingWebHits?: PendingWebHitItem[];
+    };
+    if (!res.ok) throw new Error(data.error || 'Failed to record web hit decision.');
+    if (Array.isArray(data.pendingWebHits)) {
+      setPendingWebHits(data.pendingWebHits);
+    } else {
+      setPendingWebHits((prev) => prev.filter((item) => item.id !== hit.id));
+    }
+    if (decision === 'approve' && user && isAdmin) {
+      await handleAddTrainingSample({
+        kind: 'qa',
+        intent: 'web_verified',
+        prompt: hit.query,
+        response: `${hit.snippet}\n\nSource: ${hit.title} (${hit.url})`,
         source: 'admin',
       });
     }
@@ -2101,6 +2246,7 @@ function WorkspaceApp() {
               onDeletePictureSample={handleDeletePictureSample}
               onLoadStarterCorpus={handleLoadStarterCorpus}
               onTrainAndDeploy={handleTrainAndDeploy}
+              onSaveStorageSettings={handleSaveStorageSettings}
               onReviewQueueItem={handleReviewQueueItem}
               consolidationStatus={consolidationStatus}
               serverMemory={serverMemory}
@@ -2108,6 +2254,11 @@ function WorkspaceApp() {
               onRunConsolidation={handleRunConsolidation}
               onOptimizeMemory={handleOptimizeBrainMemory}
               onDecideInsight={handleDecideInsight}
+              pendingWebHits={pendingWebHits}
+              onDecideWebHit={handleDecideWebHit}
+              customDictionary={customDictionary}
+              synonyms={synonyms}
+              onSaveCustomDictionary={handleSaveCustomDictionary}
             />
           )}
 

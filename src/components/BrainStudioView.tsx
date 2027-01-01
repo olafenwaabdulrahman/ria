@@ -15,7 +15,10 @@ import {
   Cpu,
   Database,
   Download,
+  ExternalLink,
   FlaskConical,
+  Gauge,
+  Globe,
   Image as ImageIcon,
   Loader2,
   Lock,
@@ -28,16 +31,20 @@ import {
 } from 'lucide-react';
 import {
   STARTER_TRAINING_CORPUS,
+  buildHuggingFaceInt8Package,
   estimateBrainStorageStats,
+  evaluateRiaBrain,
   inferWithRiaBrain,
   sanitizeSvg,
   svgToCssSnippet,
+  type RiaBrainEvalMetrics,
   type RiaBrainWeights,
 } from '../lib/riaBrain';
 import { triggerDownload } from '../lib/sourceExporter';
 import type {
   LearningQueueItem,
   PendingInsightItem,
+  PendingWebHitItem,
   RiaBrainManifest,
   RiaPictureSample,
   RiaTrainingSample,
@@ -96,6 +103,10 @@ interface BrainStudioViewProps {
     weightsUrl?: string;
     onProgress: (epoch: number, loss: number) => void;
   }) => Promise<RiaBrainWeights>;
+  onSaveStorageSettings?: (
+    storageBackend: NonNullable<RiaBrainManifest['storageBackend']>,
+    weightsUrl?: string
+  ) => Promise<void>;
   onReviewQueueItem: (
     item: LearningQueueItem,
     decision: 'approved' | 'rejected',
@@ -126,6 +137,14 @@ interface BrainStudioViewProps {
   onRunConsolidation?: () => Promise<{ message: string; ok: boolean }>;
   onOptimizeMemory?: () => Promise<{ message: string; ok: boolean }>;
   onDecideInsight?: (insight: PendingInsightItem, decision: 'approve' | 'reject') => Promise<void>;
+  pendingWebHits?: PendingWebHitItem[];
+  onDecideWebHit?: (hit: PendingWebHitItem, decision: 'approve' | 'reject') => Promise<void>;
+  customDictionary?: Record<string, string>;
+  synonyms?: Record<string, string[]>;
+  onSaveCustomDictionary?: (
+    entries: Record<string, string>,
+    synonyms: Record<string, string[]>
+  ) => Promise<{ ok: boolean; message: string }>;
 }
 
 function SafeSvgThumbnail({ svg, title }: { svg: string; title: string }) {
@@ -206,6 +225,7 @@ export function BrainStudioView({
   onDeletePictureSample,
   onLoadStarterCorpus,
   onTrainAndDeploy,
+  onSaveStorageSettings,
   onReviewQueueItem,
   consolidationStatus,
   serverMemory,
@@ -213,15 +233,49 @@ export function BrainStudioView({
   onRunConsolidation,
   onOptimizeMemory,
   onDecideInsight,
+  pendingWebHits = [],
+  onDecideWebHit,
+  customDictionary = {},
+  synonyms = {},
+  onSaveCustomDictionary,
 }: BrainStudioViewProps) {
-  const [subTab, setSubTab] = useState<'platform' | 'overview' | 'corpus' | 'pictures' | 'queue'>(
+  const [subTab, setSubTab] = useState<'platform' | 'overview' | 'corpus' | 'dictionary' | 'pictures' | 'queue'>(
     isAdmin ? 'platform' : 'overview'
   );
   const [consolidating, setConsolidating] = useState(false);
   const [consolidationNotice, setConsolidationNotice] = useState<string | null>(null);
   const [decidingInsightId, setDecidingInsightId] = useState<string | null>(null);
+  const [decidingWebHitId, setDecidingWebHitId] = useState<string | null>(null);
+  const [webHitNotice, setWebHitNotice] = useState<string | null>(null);
   const [optimizing, setOptimizing] = useState(false);
   const [optimizeNotice, setOptimizeNotice] = useState<string | null>(null);
+
+  // Pre-deploy accuracy scorecard state
+  const [prevEval, setPrevEval] = useState<{ version: string; metrics: RiaBrainEvalMetrics } | null>(null);
+  const [candidateEval, setCandidateEval] = useState<{ version: string; metrics: RiaBrainEvalMetrics } | null>(null);
+
+  // Custom dictionary & synonyms editor state
+  const [dictDraft, setDictDraft] = useState<Record<string, string>>(customDictionary);
+  const [synDraft, setSynDraft] = useState<Record<string, string[]>>(synonyms);
+  const [newDictWord, setNewDictWord] = useState('');
+  const [newDictDef, setNewDictDef] = useState('');
+  const [newSynCanonical, setNewSynCanonical] = useState('');
+  const [newSynAlts, setNewSynAlts] = useState('');
+  const [savingDict, setSavingDict] = useState(false);
+  const [dictNotice, setDictNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDictDraft(customDictionary);
+  }, [customDictionary]);
+
+  useEffect(() => {
+    setSynDraft(synonyms);
+  }, [synonyms]);
+
+  const currentEval = useMemo(() => {
+    if (!brain) return null;
+    return evaluateRiaBrain(brain, trainingSamples.length > 0 ? trainingSamples : STARTER_TRAINING_CORPUS);
+  }, [brain, trainingSamples]);
 
   useEffect(() => {
     if (isAdmin && onRefreshBrainStatus) {
@@ -239,7 +293,15 @@ export function BrainStudioView({
 
   // Test & Think-Variance Bench state
   const [benchPrompt, setBenchPrompt] = useState('');
-  const [benchTemp, setBenchTemp] = useState(0.75);
+  const [benchTemp, setBenchTemp] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('ria_admin_bench_temp'));
+      if (Number.isFinite(saved) && saved >= 0.15 && saved <= 1.2) return saved;
+    } catch {
+      // Ignore storage errors
+    }
+    return 0.75;
+  });
   const [benchRunning, setBenchRunning] = useState(false);
   const [benchRuns, setBenchRuns] = useState<
     Array<{
@@ -291,14 +353,121 @@ export function BrainStudioView({
     }
     return `${manifest.version}-next`;
   });
-  const [epochs, setEpochs] = useState(45);
-  const [learningRate, setLearningRate] = useState(0.22);
-  const [notes, setNotes] = useState('Trained on curated corpus, taught gaps, and approved examples.');
-  const [storageBackend, setStorageBackend] = useState<NonNullable<RiaBrainManifest['storageBackend']>>(
-    manifest?.storageBackend || 'firestore-shards'
-  );
-  const [weightsUrl, setWeightsUrl] = useState(manifest?.weightsUrl || '');
+  const [epochs, setEpochs] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('ria_admin_epochs'));
+      if (Number.isFinite(saved) && saved >= 5 && saved <= 200) return saved;
+    } catch {
+      // Ignore storage errors
+    }
+    return 45;
+  });
+  const [learningRate, setLearningRate] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('ria_admin_lr'));
+      if (Number.isFinite(saved) && saved >= 0.01 && saved <= 1) return saved;
+    } catch {
+      // Ignore storage errors
+    }
+    return 0.22;
+  });
+  const [notes, setNotes] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem('ria_admin_notes');
+      if (saved !== null && saved.trim()) return saved;
+    } catch {
+      // Ignore storage errors
+    }
+    return 'Trained on curated corpus, taught gaps, and approved examples.';
+  });
+  const [storageBackend, setStorageBackend] = useState<NonNullable<RiaBrainManifest['storageBackend']>>(() => {
+    try {
+      const saved = localStorage.getItem('ria_admin_storage_backend');
+      if (saved) return saved as NonNullable<RiaBrainManifest['storageBackend']>;
+    } catch {
+      // Ignore storage errors
+    }
+    return manifest?.storageBackend || 'firestore-shards';
+  });
+  const [weightsUrl, setWeightsUrl] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem('ria_admin_weights_url');
+      if (saved !== null) return saved;
+    } catch {
+      // Ignore storage errors
+    }
+    return manifest?.weightsUrl || '';
+  });
+  const [savingStorage, setSavingStorage] = useState(false);
+  const [storageNotice, setStorageNotice] = useState<string | null>(null);
+  const [copiedFormat, setCopiedFormat] = useState<'jsonl' | 'json' | null>(null);
   const [isTraining, setIsTraining] = useState(false);
+
+  // Hydrate from Firestore manifest only when user has no local draft saved yet
+  useEffect(() => {
+    try {
+      const hasBackendDraft = localStorage.getItem('ria_admin_storage_backend') !== null;
+      const hasUrlDraft = localStorage.getItem('ria_admin_weights_url') !== null;
+      if (!hasBackendDraft && manifest?.storageBackend) {
+        setStorageBackend(manifest.storageBackend);
+      }
+      if (!hasUrlDraft && manifest?.weightsUrl) {
+        setWeightsUrl(manifest.weightsUrl);
+      }
+    } catch {
+      if (manifest?.storageBackend) setStorageBackend(manifest.storageBackend);
+      if (manifest?.weightsUrl) setWeightsUrl(manifest.weightsUrl);
+    }
+  }, [manifest?.storageBackend, manifest?.weightsUrl]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('ria_admin_epochs', String(epochs));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [epochs]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('ria_admin_lr', String(learningRate));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [learningRate]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('ria_admin_notes', notes);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [notes]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('ria_admin_bench_temp', String(benchTemp));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [benchTemp]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('ria_admin_storage_backend', storageBackend);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [storageBackend]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('ria_admin_weights_url', weightsUrl);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [weightsUrl]);
+
   const [liveLoss, setLiveLoss] = useState<Array<{ epoch: number; loss: number }>>([]);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -457,25 +626,50 @@ export function BrainStudioView({
     if (!file) return;
     setErrorMsg(null);
     try {
-      const text = await file.text();
-      const lines = text.split('\n').map((l) => l.trim()).filter(Boolean).slice(0, 30);
+      const text = (await file.text()).trim();
+      const validKinds = new Set<RiaTrainingSample['kind']>(['qa', 'dialog', 'document', 'code']);
+      let records: Array<{ prompt?: string; response?: string; intent?: string; kind?: string }> = [];
+
+      if (text.startsWith('[') || text.startsWith('{\n') || (/^\s*\{/.test(text) && !text.includes('\n{'))) {
+        try {
+          const parsed = JSON.parse(text) as unknown;
+          if (Array.isArray(parsed)) {
+            records = parsed as typeof records;
+          } else if (parsed && typeof parsed === 'object') {
+            records = [parsed as (typeof records)[number]];
+          }
+        } catch {
+          // Fall back to line-delimited JSONL parsing below
+        }
+      }
+
+      if (records.length === 0) {
+        records = text
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as (typeof records)[number]);
+      }
+
       let imported = 0;
-      for (const line of lines) {
-        const obj = JSON.parse(line) as { prompt?: string; response?: string; intent?: string; kind?: RiaTrainingSample['kind'] };
-        if (obj.prompt && obj.response) {
+      for (const obj of records.slice(0, 100)) {
+        if (obj?.prompt && obj?.response) {
+          const kindVal = obj.kind && validKinds.has(obj.kind as RiaTrainingSample['kind'])
+            ? (obj.kind as RiaTrainingSample['kind'])
+            : 'qa';
           await onAddTrainingSample({
-            kind: obj.kind || 'qa',
-            intent: obj.intent || 'custom',
-            prompt: obj.prompt.slice(0, 4000),
-            response: obj.response.slice(0, 12000),
+            kind: kindVal,
+            intent: (obj.intent || 'custom').slice(0, 64),
+            prompt: String(obj.prompt).slice(0, 8000),
+            response: String(obj.response).slice(0, 20000),
             source: 'admin',
           });
           imported++;
         }
       }
-      setStatusMsg(`Imported ${imported} training examples from ${file.name}.`);
+      setStatusMsg(`Imported ${imported} training example(s) from ${file.name}.`);
     } catch {
-      setErrorMsg('Expected JSONL file with {"prompt","response","intent"} per line.');
+      setErrorMsg('Expected JSONL (one {"prompt","response","intent","kind"} object per line) or a JSON array of those objects.');
     } finally {
       e.target.value = '';
     }
@@ -597,6 +791,13 @@ export function BrainStudioView({
     setErrorMsg(null);
     setStatusMsg(null);
     setLiveLoss([]);
+    const evalDataset = trainingSamples.length > 0 ? trainingSamples : STARTER_TRAINING_CORPUS;
+    if (brain) {
+      setPrevEval({
+        version: brain.version,
+        metrics: evaluateRiaBrain(brain, evalDataset),
+      });
+    }
     try {
       const deployed = await onTrainAndDeploy({
         version: version.trim() || '1.0.0',
@@ -609,8 +810,10 @@ export function BrainStudioView({
           setLiveLoss((prev) => [...prev, { epoch, loss }]);
         },
       });
+      const nextMetrics = evaluateRiaBrain(deployed, evalDataset);
+      setCandidateEval({ version: deployed.version, metrics: nextMetrics });
       setStatusMsg(
-        `Deployed ria-core v${deployed.version} (${deployed.trainingStats.parameterCount.toLocaleString()} params, final loss ${deployed.trainingStats.finalLoss}).`
+        `Deployed ria-core v${deployed.version} (${deployed.trainingStats.parameterCount.toLocaleString()} params, loss ${deployed.trainingStats.finalLoss}, accuracy ${(nextMetrics.accuracy * 100).toFixed(1)}%).`
       );
       const parts = deployed.version.split('.').map(Number);
       if (parts.length === 3 && parts.every((n) => !Number.isNaN(n))) {
@@ -627,6 +830,19 @@ export function BrainStudioView({
     if (!brain) return;
     const blob = new Blob([JSON.stringify(brain)], { type: 'application/json' });
     triggerDownload(blob, `ria-core-v${brain.version}-weights.json`);
+  };
+
+  const downloadInt8HfPackage = () => {
+    if (!brain) return;
+    const pkg = buildHuggingFaceInt8Package(brain);
+    const blob = new Blob([pkg.json], { type: 'application/json' });
+    triggerDownload(blob, pkg.filename);
+    const savedPct = pkg.originalBytes > 0
+      ? Math.max(0, Math.round(((pkg.originalBytes - pkg.quantizedBytes) / pkg.originalBytes) * 100))
+      : 0;
+    setStatusMsg(
+      `Exported ${pkg.filename} (${formatBytes(pkg.quantizedBytes)}, ${savedPct}% smaller than ${formatBytes(pkg.originalBytes)} FP JSON).`
+    );
   };
 
   // Non-admin read-only view (Training Platform & teaching controls are strictly Admin-only)
@@ -695,20 +911,31 @@ export function BrainStudioView({
 
         <div className="flex flex-wrap items-center gap-2">
           {brain && (
-            <button
-              type="button"
-              onClick={downloadWeights}
-              className="h-9 px-3 inline-flex items-center gap-1.5 text-xs font-medium bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 hover:border-blue-500 whitespace-nowrap"
-            >
-              <Download className="w-3.5 h-3.5" />
-              Export weights
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={downloadWeights}
+                className="h-9 px-3 inline-flex items-center gap-1.5 text-xs font-medium bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 hover:border-blue-500 whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Export weights
+              </button>
+              <button
+                type="button"
+                onClick={downloadInt8HfPackage}
+                className="h-9 px-3 inline-flex items-center gap-1.5 text-xs font-medium bg-white dark:bg-[#111827] border border-blue-200 dark:border-blue-800 rounded-lg text-blue-700 dark:text-blue-300 hover:border-blue-500 whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Export Int8 HF
+              </button>
+            </>
           )}
           <div className="inline-flex flex-wrap items-center p-1 rounded-lg bg-slate-200/70 dark:bg-slate-800 gap-1">
             {([
               ['platform', `Teach (${pendingUnknownCount + pendingCorrectionCount})`],
               ['overview', 'Deploy & Storage'],
               ['corpus', `Corpus (${trainingSamples.length})`],
+              ['dictionary', `Dict (${Object.keys(dictDraft).length + Object.keys(synDraft).length})`],
               ['pictures', `Pictures (${pictureSamples.length})`],
               ['queue', `Queue (${pendingQueue.length})`],
             ] as const).map(([id, label]) => (
@@ -1160,6 +1387,108 @@ export function BrainStudioView({
               </div>
             )}
           </div>
+
+          {/* Pending Web Search Hits Review Queue */}
+          <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white inline-flex items-center gap-2">
+                  <Globe className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                  Web search hits awaiting review
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Strong snippets captured from native DuckDuckGo and Wikipedia lookups wait here before entering ria&apos;s permanent corpus.
+                </p>
+              </div>
+              <span className="text-xs text-slate-500 tabular-nums">
+                {pendingWebHits.length} waiting
+              </span>
+            </div>
+
+            {webHitNotice && (
+              <div className="px-3 py-2 text-xs rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300">
+                {webHitNotice}
+              </div>
+            )}
+
+            {pendingWebHits.length === 0 ? (
+              <div className="py-5 text-center text-xs text-slate-500 border border-dashed border-slate-200 dark:border-slate-800 rounded-lg">
+                No captured web hits waiting. Ask ria questions with Web Search enabled to queue strong references for review.
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {pendingWebHits.map((hit) => (
+                  <div
+                    key={hit.id}
+                    className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 space-y-2"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+                      <span className="uppercase tracking-wider font-medium text-blue-600 dark:text-blue-400">
+                        {hit.source}
+                      </span>
+                      <a
+                        href={hit.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline truncate max-w-[260px]"
+                      >
+                        <ExternalLink className="w-3 h-3 shrink-0" />
+                        {hit.title}
+                      </a>
+                    </div>
+                    <div className="text-xs font-medium text-slate-900 dark:text-white">
+                      Query: {hit.query}
+                    </div>
+                    <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                      {hit.snippet}
+                    </p>
+                    <div className="flex justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={decidingWebHitId === hit.id}
+                        onClick={async () => {
+                          if (!onDecideWebHit) return;
+                          setDecidingWebHitId(hit.id);
+                          setWebHitNotice(null);
+                          try {
+                            await onDecideWebHit(hit, 'reject');
+                          } catch (err) {
+                            setWebHitNotice(err instanceof Error ? err.message : 'Could not dismiss hit.');
+                          } finally {
+                            setDecidingWebHitId(null);
+                          }
+                        }}
+                        className="h-8 px-3 text-xs border border-slate-200 dark:border-slate-700 rounded-md text-slate-600 dark:text-slate-300 hover:text-rose-500 disabled:opacity-50"
+                      >
+                        Dismiss
+                      </button>
+                      <button
+                        type="button"
+                        disabled={decidingWebHitId === hit.id}
+                        onClick={async () => {
+                          if (!onDecideWebHit) return;
+                          setDecidingWebHitId(hit.id);
+                          setWebHitNotice(null);
+                          try {
+                            await onDecideWebHit(hit, 'approve');
+                            setWebHitNotice(`Added "${hit.title}" to corpus as web_verified.`);
+                          } catch (err) {
+                            setWebHitNotice(err instanceof Error ? err.message : 'Could not approve hit.');
+                          } finally {
+                            setDecidingWebHitId(null);
+                          }
+                        }}
+                        className="h-8 px-3.5 inline-flex items-center gap-1.5 text-xs font-medium bg-emerald-600 hover:bg-emerald-700 text-white rounded-md disabled:opacity-50"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        Approve &amp; add to corpus
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -1275,6 +1604,124 @@ export function BrainStudioView({
             </div>
           </div>
 
+          {/* Pre-deploy Accuracy Scorecard */}
+          {currentEval && (() => {
+            const activeMetrics = candidateEval?.metrics ?? currentEval;
+            const baselineMetrics = prevEval?.metrics ?? null;
+            const fmtDelta = (curr: number, prev: number | null, suffix = '%', scale = 100) => {
+              if (prev === null) return null;
+              const diff = (curr - prev) * scale;
+              if (Math.abs(diff) < 0.05) return null;
+              const sign = diff > 0 ? '+' : '';
+              return (
+                <span className={`text-[11px] font-medium tabular-nums ${diff > 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                  {sign}{diff.toFixed(1)}{suffix}
+                </span>
+              );
+            };
+            const weakestIntents = [...activeMetrics.perIntent]
+              .sort((a, b) => a.accuracy - b.accuracy || b.count - a.count)
+              .slice(0, 6);
+
+            return (
+              <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Gauge className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                    <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                      Pre-deploy accuracy scorecard
+                    </h2>
+                  </div>
+                  <div className="text-xs text-slate-500 font-mono">
+                    {baselineMetrics && candidateEval
+                      ? `v${prevEval?.version} → v${candidateEval.version}`
+                      : `Active v${brain?.version ?? '—'} · ${activeMetrics.totalSamples} eval samples`}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-100 dark:border-slate-800">
+                    <div className="text-[11px] text-slate-500">Top-1 accuracy</div>
+                    <div className="flex items-baseline gap-2 mt-0.5">
+                      <span className="font-display text-lg font-semibold text-slate-900 dark:text-white tabular-nums">
+                        {(activeMetrics.accuracy * 100).toFixed(1)}%
+                      </span>
+                      {fmtDelta(activeMetrics.accuracy, baselineMetrics?.accuracy ?? null)}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-100 dark:border-slate-800">
+                    <div className="text-[11px] text-slate-500">Top-3 accuracy</div>
+                    <div className="flex items-baseline gap-2 mt-0.5">
+                      <span className="font-display text-lg font-semibold text-slate-900 dark:text-white tabular-nums">
+                        {(activeMetrics.top3Accuracy * 100).toFixed(1)}%
+                      </span>
+                      {fmtDelta(activeMetrics.top3Accuracy, baselineMetrics?.top3Accuracy ?? null)}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-100 dark:border-slate-800">
+                    <div className="text-[11px] text-slate-500">Macro-F1</div>
+                    <div className="flex items-baseline gap-2 mt-0.5">
+                      <span className="font-display text-lg font-semibold text-slate-900 dark:text-white tabular-nums">
+                        {(activeMetrics.macroF1 * 100).toFixed(1)}%
+                      </span>
+                      {fmtDelta(activeMetrics.macroF1, baselineMetrics?.macroF1 ?? null)}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-100 dark:border-slate-800">
+                    <div className="text-[11px] text-slate-500">Avg confidence</div>
+                    <div className="flex items-baseline gap-2 mt-0.5">
+                      <span className="font-display text-lg font-semibold text-slate-900 dark:text-white tabular-nums">
+                        {(activeMetrics.avgConfidence * 100).toFixed(1)}%
+                      </span>
+                      {fmtDelta(activeMetrics.avgConfidence, baselineMetrics?.avgConfidence ?? null)}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-100 dark:border-slate-800">
+                    <div className="text-[11px] text-slate-500">Unknown rate</div>
+                    <div className="flex items-baseline gap-2 mt-0.5">
+                      <span className="font-display text-lg font-semibold text-slate-900 dark:text-white tabular-nums">
+                        {(activeMetrics.unknownRate * 100).toFixed(1)}%
+                      </span>
+                      {baselineMetrics !== null && activeMetrics.unknownRate !== baselineMetrics.unknownRate && (
+                        <span className={`text-[11px] font-medium tabular-nums ${activeMetrics.unknownRate < baselineMetrics.unknownRate ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                          {activeMetrics.unknownRate > baselineMetrics.unknownRate ? '+' : ''}
+                          {((activeMetrics.unknownRate - baselineMetrics.unknownRate) * 100).toFixed(1)}%
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {weakestIntents.length > 0 && (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs border-t border-slate-100 dark:border-slate-800">
+                      <thead>
+                        <tr className="text-slate-500">
+                          <th className="py-2 pr-3 font-medium">Intent (lowest first)</th>
+                          <th className="py-2 px-3 font-medium tabular-nums">Samples</th>
+                          <th className="py-2 px-3 font-medium tabular-nums">Correct</th>
+                          <th className="py-2 pl-3 font-medium text-right tabular-nums">Accuracy</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {weakestIntents.map((row) => (
+                          <tr key={row.intent}>
+                            <td className="py-2 pr-3 font-mono text-slate-700 dark:text-slate-300">{row.intent}</td>
+                            <td className="py-2 px-3 text-slate-500 tabular-nums">{row.count}</td>
+                            <td className="py-2 px-3 text-slate-500 tabular-nums">{row.correct}</td>
+                            <td className="py-2 pl-3 text-right tabular-nums font-medium text-slate-900 dark:text-white">
+                              {(row.accuracy * 100).toFixed(0)}%
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
           {/* Storage Scaling Beyond Firestore 1 MB Limit */}
           <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1320,14 +1767,59 @@ export function BrainStudioView({
                 </select>
               </div>
               <div>
-                <label className="block text-xs text-slate-500 mb-1">External weights URL (Hugging Face JSON / blob)</label>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-xs text-slate-500">External weights URL (Hugging Face JSON / blob)</label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStorageBackend('huggingface');
+                      setWeightsUrl('https://huggingface.co/Olafenwa/ria-core-1/resolve/main/ria-core-v1.0.19-weights.json');
+                    }}
+                    className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap"
+                  >
+                    Use Olafenwa/ria-core-1
+                  </button>
+                </div>
                 <input
                   value={weightsUrl}
                   onChange={(e) => setWeightsUrl(e.target.value)}
-                  placeholder="https://huggingface.co/you/ria-core/resolve/main/weights.json"
+                  placeholder="https://huggingface.co/Olafenwa/ria-core-1/resolve/main/ria-core-v1.0.19-weights.json"
                   className="w-full h-9 px-3 text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
                 />
               </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs text-slate-500">
+                {storageNotice ? (
+                  <span className="text-emerald-600 dark:text-emerald-400 font-medium">{storageNotice}</span>
+                ) : (
+                  'Saved automatically in this browser; click Save to sync to Firestore globally.'
+                )}
+              </div>
+              {onSaveStorageSettings && (
+                <button
+                  type="button"
+                  disabled={savingStorage}
+                  onClick={async () => {
+                    setSavingStorage(true);
+                    setStorageNotice(null);
+                    setErrorMsg(null);
+                    try {
+                      await onSaveStorageSettings(storageBackend, weightsUrl.trim() || undefined);
+                      setStorageNotice('Storage settings saved to Firestore.');
+                    } catch (err) {
+                      setErrorMsg(err instanceof Error ? err.message : 'Failed to save storage settings.');
+                    } finally {
+                      setSavingStorage(false);
+                    }
+                  }}
+                  className="h-8 px-3.5 inline-flex items-center gap-1.5 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg disabled:opacity-50 whitespace-nowrap"
+                >
+                  {savingStorage ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                  {savingStorage ? 'Saving...' : 'Save storage settings'}
+                </button>
+              )}
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400">
@@ -1470,6 +1962,196 @@ export function BrainStudioView({
         </div>
       )}
 
+      {/* TAB: Custom Dictionary & Synonyms Editor */}
+      {subTab === 'dictionary' && (
+        <div className="space-y-6">
+          <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                  Admin dictionary &amp; synonyms
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Add domain definitions and synonym groups so ria&apos;s feature hashing and dictionary lookup match varied phrasings. Changes sync immediately to Cloud Brain and bake into the next training run.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={savingDict}
+                onClick={async () => {
+                  if (!onSaveCustomDictionary) return;
+                  setSavingDict(true);
+                  setDictNotice(null);
+                  try {
+                    const out = await onSaveCustomDictionary(dictDraft, synDraft);
+                    setDictNotice(out.message);
+                  } catch (err) {
+                    setDictNotice(err instanceof Error ? err.message : 'Could not save dictionary.');
+                  } finally {
+                    setSavingDict(false);
+                  }
+                }}
+                className="h-9 px-4 inline-flex items-center gap-1.5 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg disabled:opacity-50 whitespace-nowrap"
+              >
+                {savingDict ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                {savingDict ? 'Saving...' : 'Save & sync to Cloud Brain'}
+              </button>
+            </div>
+
+            {dictNotice && (
+              <div className="px-3 py-2 text-xs rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300">
+                {dictNotice}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 pt-2">
+              {/* Custom Word Definitions */}
+              <div className="space-y-3">
+                <h3 className="text-xs font-semibold text-slate-900 dark:text-white uppercase tracking-wider">
+                  Custom definitions ({Object.keys(dictDraft).length})
+                </h3>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    value={newDictWord}
+                    onChange={(e) => setNewDictWord(e.target.value)}
+                    placeholder="Word (e.g. embedding)"
+                    className="sm:w-40 h-9 px-3 text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                  />
+                  <input
+                    value={newDictDef}
+                    onChange={(e) => setNewDictDef(e.target.value)}
+                    placeholder="Concise definition..."
+                    className="flex-1 h-9 px-3 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const word = newDictWord.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+                      const def = newDictDef.trim();
+                      if (!word || !def) return;
+                      setDictDraft((prev) => ({ ...prev, [word]: def.slice(0, 260) }));
+                      setNewDictWord('');
+                      setNewDictDef('');
+                    }}
+                    className="h-9 px-3 inline-flex items-center justify-center gap-1 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 hover:border-blue-500 whitespace-nowrap"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Add
+                  </button>
+                </div>
+
+                {Object.keys(dictDraft).length === 0 ? (
+                  <div className="py-5 text-center text-xs text-slate-500 border border-dashed border-slate-200 dark:border-slate-800 rounded-lg">
+                    No custom words added yet. Built-in trained dictionary weights still remain active.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg max-h-80 overflow-y-auto">
+                    {Object.entries(dictDraft).map(([word, def]) => (
+                      <div key={word} className="p-3 flex items-start justify-between gap-3 text-xs">
+                        <div className="space-y-0.5 min-w-0">
+                          <div className="font-mono font-semibold text-slate-900 dark:text-white">{word}</div>
+                          <div className="text-slate-600 dark:text-slate-400 leading-relaxed">{def}</div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDictDraft((prev) => {
+                              const next = { ...prev };
+                              delete next[word];
+                              return next;
+                            })
+                          }
+                          aria-label={`Remove ${word}`}
+                          className="p-1 text-slate-400 hover:text-rose-500 shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Synonym Groups */}
+              <div className="space-y-3">
+                <h3 className="text-xs font-semibold text-slate-900 dark:text-white uppercase tracking-wider">
+                  Synonym groups ({Object.keys(synDraft).length})
+                </h3>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    value={newSynCanonical}
+                    onChange={(e) => setNewSynCanonical(e.target.value)}
+                    placeholder="Base word (e.g. build)"
+                    className="sm:w-40 h-9 px-3 text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                  />
+                  <input
+                    value={newSynAlts}
+                    onChange={(e) => setNewSynAlts(e.target.value)}
+                    placeholder="Comma-separated (create, make, code)"
+                    className="flex-1 h-9 px-3 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const base = newSynCanonical.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+                      const alts = Array.from(
+                        new Set(
+                          newSynAlts
+                            .split(',')
+                            .map((s) => s.trim().toLowerCase().replace(/[^a-z0-9_-]/g, ''))
+                            .filter((s) => s && s !== base)
+                        )
+                      ).slice(0, 12);
+                      if (!base || alts.length === 0) return;
+                      setSynDraft((prev) => ({ ...prev, [base]: alts }));
+                      setNewSynCanonical('');
+                      setNewSynAlts('');
+                    }}
+                    className="h-9 px-3 inline-flex items-center justify-center gap-1 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 hover:border-blue-500 whitespace-nowrap"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Add
+                  </button>
+                </div>
+
+                {Object.keys(synDraft).length === 0 ? (
+                  <div className="py-5 text-center text-xs text-slate-500 border border-dashed border-slate-200 dark:border-slate-800 rounded-lg">
+                    No synonym groups added yet. Grouping similar words boosts intent accuracy.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg max-h-80 overflow-y-auto">
+                    {Object.entries(synDraft).map(([base, alts]) => (
+                      <div key={base} className="p-3 flex items-start justify-between gap-3 text-xs">
+                        <div className="space-y-0.5 min-w-0">
+                          <div className="font-mono font-semibold text-slate-900 dark:text-white">{base}</div>
+                          <div className="text-slate-600 dark:text-slate-400 font-mono">
+                            {alts.join(', ')}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSynDraft((prev) => {
+                              const next = { ...prev };
+                              delete next[base];
+                              return next;
+                            })
+                          }
+                          aria-label={`Remove ${base} synonyms`}
+                          className="p-1 text-slate-400 hover:text-rose-500 shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* TAB 3: Corpus Resources */}
       {subTab === 'corpus' && (
         <div className="space-y-6">
@@ -1491,11 +2173,79 @@ export function BrainStudioView({
                 </button>
                 <label className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-lg cursor-pointer text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap">
                   <Upload className="w-3.5 h-3.5" />
-                  Import JSONL
-                  <input type="file" accept=".jsonl,.txt" onChange={handleImportJsonl} className="hidden" />
+                  Import JSON / JSONL
+                  <input type="file" accept=".jsonl,.json,.txt" onChange={handleImportJsonl} className="hidden" />
                 </label>
               </div>
             </div>
+
+            {(() => {
+              const jsonlSample = [
+                '{"kind":"qa","intent":"science","prompt":"What is photosynthesis?","response":"Photosynthesis is how plants convert sunlight, water, and carbon dioxide into glucose and oxygen."}',
+                '{"kind":"dialog","intent":"greeting","prompt":"Good evening ria","response":"Good evening! What are we building or exploring today?"}',
+                '{"kind":"code","intent":"coding_js","prompt":"Debounce a function in JS","response":"function debounce(fn, ms = 250) { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; }"}',
+              ].join('\n');
+              const jsonArraySample = JSON.stringify(
+                [
+                  {
+                    kind: 'qa',
+                    intent: 'science',
+                    prompt: 'What is photosynthesis?',
+                    response: 'Photosynthesis is how plants convert sunlight, water, and carbon dioxide into glucose and oxygen.',
+                  },
+                  {
+                    kind: 'document',
+                    intent: 'definition',
+                    prompt: 'Explain recursion simply',
+                    response: 'Recursion is when a function solves a problem by calling itself on a smaller version of the same input until it hits a base case.',
+                  },
+                ],
+                null,
+                2
+              );
+              const copySample = async (which: 'jsonl' | 'json', value: string) => {
+                try {
+                  await navigator.clipboard.writeText(value);
+                  setCopiedFormat(which);
+                  setTimeout(() => setCopiedFormat(null), 1600);
+                } catch {
+                  setErrorMsg('Clipboard access was denied by the browser.');
+                }
+              };
+              return (
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-medium text-slate-800 dark:text-slate-200">
+                      Training format for AI platforms (<span className="font-mono">.jsonl</span> or <span className="font-mono">.json</span> array)
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void copySample('jsonl', jsonlSample)}
+                        className="h-7 px-2.5 inline-flex items-center gap-1 text-[11px] font-medium bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-700 dark:text-slate-200 hover:border-blue-500 whitespace-nowrap"
+                      >
+                        {copiedFormat === 'jsonl' ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+                        {copiedFormat === 'jsonl' ? 'Copied JSONL' : 'Copy JSONL'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void copySample('json', jsonArraySample)}
+                        className="h-7 px-2.5 inline-flex items-center gap-1 text-[11px] font-medium bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-700 dark:text-slate-200 hover:border-blue-500 whitespace-nowrap"
+                      >
+                        {copiedFormat === 'json' ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+                        {copiedFormat === 'json' ? 'Copied JSON' : 'Copy JSON'}
+                      </button>
+                    </div>
+                  </div>
+                  <pre className="text-[11px] font-mono text-slate-700 dark:text-slate-300 overflow-x-auto leading-relaxed">
+{jsonlSample}
+                  </pre>
+                  <p className="text-[11px] text-slate-500">
+                    Required: <span className="font-mono">prompt</span>, <span className="font-mono">response</span>. Optional: <span className="font-mono">intent</span> (topic label) and <span className="font-mono">kind</span> (<span className="font-mono">&quot;qa&quot; | &quot;dialog&quot; | &quot;document&quot; | &quot;code&quot;</span>). Up to 100 entries per import.
+                  </p>
+                </div>
+              );
+            })()}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <select
                 value={kind}

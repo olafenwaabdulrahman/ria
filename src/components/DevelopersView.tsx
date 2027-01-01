@@ -1,5 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Area,
+  AreaChart,
   Bar,
   BarChart,
   CartesianGrid,
@@ -140,8 +142,29 @@ export function DevelopersView({
     return recent.map((l, idx) => ({
       label: `#${idx + 1}`,
       tokens: l.totalTokens,
+      latencyMs: l.latencyMs,
+      ok: l.status === 'ok' ? 1 : 0,
+      errors: l.status === 'ok' ? 0 : 1,
       source: l.source,
     }));
+  }, [usageLogs]);
+
+  const perfStats = useMemo(() => {
+    if (usageLogs.length === 0) {
+      return { total: 0, errorRate: 0, p50: 0, p95: 0, avgLatency: 0 };
+    }
+    const latencies = usageLogs.map((l) => l.latencyMs).sort((a, b) => a - b);
+    const errors = usageLogs.filter((l) => l.status !== 'ok').length;
+    const p50 = latencies[Math.floor(latencies.length * 0.5)] || 0;
+    const p95 = latencies[Math.min(latencies.length - 1, Math.floor(latencies.length * 0.95))] || 0;
+    const avgLatency = Math.round(latencies.reduce((s, v) => s + v, 0) / latencies.length);
+    return {
+      total: usageLogs.length,
+      errorRate: (errors / usageLogs.length) * 100,
+      p50,
+      p95,
+      avgLatency,
+    };
   }, [usageLogs]);
 
   const baseUrl = typeof window !== 'undefined' ? window.location.origin : 'https://your-ria-deployment.web.app';
@@ -412,22 +435,122 @@ console.log(data.choices[0].message.content);`;
             )}
           </div>
 
-          {/* Usage Analytics Chart */}
-          <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3">
-            <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
-              Recent token throughput
-            </h2>
-            {chartData.length === 0 ? (
-              <div className="h-48 flex items-center justify-center text-sm text-slate-500">
-                Token metrics will chart automatically once requests are logged.
+          {/* Usage & Reliability Analytics */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-1">
+              <div className="text-xs text-slate-500">Tracked requests</div>
+              <div className="font-display text-xl font-semibold text-slate-900 dark:text-white tabular-nums">
+                {perfStats.total}
               </div>
-            ) : (
-              <div className="h-56 w-full">
+              <div className="text-[11px] text-slate-500">Recent window</div>
+            </div>
+            <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-1">
+              <div className="text-xs text-slate-500">Median latency (p50)</div>
+              <div className="font-display text-xl font-semibold text-slate-900 dark:text-white tabular-nums">
+                {perfStats.p50} ms
+              </div>
+              <div className="text-[11px] text-slate-500 tabular-nums">avg {perfStats.avgLatency} ms</div>
+            </div>
+            <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-1">
+              <div className="text-xs text-slate-500">Tail latency (p95)</div>
+              <div className="font-display text-xl font-semibold text-slate-900 dark:text-white tabular-nums">
+                {perfStats.p95} ms
+              </div>
+              <div className="text-[11px] text-slate-500">Slowest 5% threshold</div>
+            </div>
+            <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-1">
+              <div className="text-xs text-slate-500">Error / limit rate</div>
+              <div
+                className={`font-display text-xl font-semibold tabular-nums ${
+                  perfStats.errorRate > 5
+                    ? 'text-rose-600 dark:text-rose-400'
+                    : 'text-emerald-600 dark:text-emerald-400'
+                }`}
+              >
+                {perfStats.errorRate.toFixed(1)}%
+              </div>
+              <div className="text-[11px] text-slate-500">HTTP errors &amp; 429s</div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3">
+              <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                Recent token throughput
+              </h2>
+              {chartData.length === 0 ? (
+                <div className="h-48 flex items-center justify-center text-sm text-slate-500">
+                  Token metrics will chart automatically once requests are logged.
+                </div>
+              ) : (
+                <div className="h-56 w-full">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={chartData}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.2)" />
+                      <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#64748b' }} />
+                      <YAxis tick={{ fontSize: 11, fill: '#64748b' }} />
+                      <Tooltip
+                        contentStyle={{
+                          backgroundColor: '#0f172a',
+                          border: 'none',
+                          borderRadius: '8px',
+                          color: '#f8fafc',
+                          fontSize: '12px',
+                        }}
+                      />
+                      <Bar dataKey="tokens" fill="#2563eb" radius={[4, 4, 0, 0]} />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              )}
+            </div>
+
+            <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                  Request latency (ms)
+                </h2>
+                <span className="text-[11px] text-slate-500">OK vs Error</span>
+              </div>
+              {chartData.length === 0 ? (
+                <div className="h-48 flex items-center justify-center text-sm text-slate-500">
+                  Latency &amp; reliability will chart automatically once requests are logged.
+                </div>
+              ) : (
+                <div className="h-56 w-full">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <AreaChart data={chartData}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.2)" />
+                      <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#64748b' }} />
+                      <YAxis tick={{ fontSize: 11, fill: '#64748b' }} unit="ms" />
+                      <Tooltip
+                        contentStyle={{
+                          backgroundColor: '#0f172a',
+                          border: 'none',
+                          borderRadius: '8px',
+                          color: '#f8fafc',
+                          fontSize: '12px',
+                        }}
+                      />
+                      <Area type="monotone" dataKey="latencyMs" stroke="#10b981" fill="#10b981" fillOpacity={0.2} strokeWidth={2} />
+                    </AreaChart>
+                  </ResponsiveContainer>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {chartData.length > 0 && (
+            <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3">
+              <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                Success vs errors per recent request
+              </h2>
+              <div className="h-40 w-full">
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart data={chartData}>
                     <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.2)" />
                     <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#64748b' }} />
-                    <YAxis tick={{ fontSize: 11, fill: '#64748b' }} />
+                    <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: '#64748b' }} />
                     <Tooltip
                       contentStyle={{
                         backgroundColor: '#0f172a',
@@ -437,12 +560,13 @@ console.log(data.choices[0].message.content);`;
                         fontSize: '12px',
                       }}
                     />
-                    <Bar dataKey="tokens" fill="#2563eb" radius={[4, 4, 0, 0]} />
+                    <Bar dataKey="ok" stackId="a" fill="#10b981" radius={[0, 0, 0, 0]} name="OK" />
+                    <Bar dataKey="errors" stackId="a" fill="#ef4444" radius={[4, 4, 0, 0]} name="Error / 429" />
                   </BarChart>
                 </ResponsiveContainer>
               </div>
-            )}
-          </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -500,7 +624,7 @@ console.log(data.choices[0].message.content);`;
                 onChange={(e) => setSandboxSearch(e.target.checked)}
                 className="rounded border-slate-300"
               />
-              Enable live Google Search grounding
+              Enable native Web Search (DuckDuckGo &amp; Wikipedia)
             </label>
             <div>
               <label className="block text-xs text-slate-500 mb-1">Prompt</label>

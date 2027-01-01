@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react';
 import {
+  BookOpen,
   Check,
   CloudUpload,
+  Copy,
   Cpu,
   Download,
   FileCode,
@@ -62,6 +64,182 @@ export function SourceOfflineView({
   const [publishing, setPublishing] = useState(false);
   const [downloadingVer, setDownloadingVer] = useState<string | null>(null);
   const [modelNotice, setModelNotice] = useState<string | null>(null);
+  const [tutorialTab, setTutorialTab] = useState<'node' | 'python' | 'android' | 'ios' | 'desktop' | 'flutter' | 'iframe'>('node');
+  const [copiedTutorial, setCopiedTutorial] = useState<string | null>(null);
+
+  const tutorials: Record<
+    typeof tutorialTab,
+    { label: string; title: string; steps: string[]; code: string }
+  > = {
+    node: {
+      label: 'Node / REST',
+      title: 'Call ria from Node.js, Express, or any backend',
+      steps: [
+        'Create an API key (starts with ria_) inside the API & Sandbox tab.',
+        'Keep the key in an environment variable on your server (never hardcode it in browser code).',
+        'Send OpenAI-compatible requests to https://riamodel.netlify.app/api/v1/chat/completions (proxied to Render in the background).',
+      ],
+      code: `const res = await fetch('https://riamodel.netlify.app/api/v1/chat/completions', {
+  method: 'POST',
+  headers: {
+    'Content-Type': 'application/json',
+    Authorization: \`Bearer \${process.env.RIA_API_KEY}\`,
+  },
+  body: JSON.stringify({
+    model: 'ria-core',
+    messages: [{ role: 'user', content: 'Explain cosine similarity simply.' }],
+  }),
+});
+const data = await res.json();
+console.log(data.choices?.[0]?.message?.content);`,
+    },
+    python: {
+      label: 'Python',
+      title: 'Use ria inside Python scripts, bots, or notebooks',
+      steps: [
+        'Install requests: pip install requests',
+        'Export your key in your shell: export RIA_API_KEY="ria_your_key"',
+        'Call /api/v1/chat/completions or load exported ria-core weights JSON directly.',
+      ],
+      code: `import os, requests
+
+resp = requests.post(
+    "https://riamodel.netlify.app/api/v1/chat/completions",
+    headers={
+        "Authorization": f"Bearer {os.environ['RIA_API_KEY']}",
+        "Content-Type": "application/json",
+    },
+    json={
+        "model": "ria-core",
+        "messages": [{"role": "user", "content": "Hello ria!"}],
+    },
+    timeout=60,
+)
+print(resp.json()["choices"][0]["message"]["content"])`,
+    },
+    android: {
+      label: 'Android WebView',
+      title: 'Package ria inside an Android app (Kotlin)',
+      steps: [
+        'Enable INTERNET permission in AndroidManifest.xml (optional if loading offline HTML).',
+        'Enable JavaScript and DOM storage so IndexedDB offline models work inside the WebView.',
+        'For 100% offline packaging, click "Download offline HTML" above, place it at app/src/main/assets/ria.html, and load file:///android_asset/ria.html.',
+      ],
+      code: `val webView = findViewById<WebView>(R.id.webView)
+webView.settings.apply {
+    javaScriptEnabled = true
+    domStorageEnabled = true
+    databaseEnabled = true
+    allowFileAccess = true
+}
+// Online hosted UI (proxies /api/* in the background):
+webView.loadUrl("https://riamodel.netlify.app")
+
+// Or 100% offline single-file bundle:
+// webView.loadUrl("file:///android_asset/ria.html")`,
+    },
+    ios: {
+      label: 'iOS WKWebView',
+      title: 'Embed ria in an iOS or macOS app (Swift)',
+      steps: [
+        'Add WebKit to your Swift / SwiftUI project.',
+        'Create a WKWebView pointing at https://riamodel.netlify.app.',
+        'For offline packaging, drag the downloaded ria-offline.html file into your Xcode target and load it with loadFileURL.',
+      ],
+      code: `import SwiftUI
+import WebKit
+
+struct RiaWebView: UIViewRepresentable {
+    func makeUIView(context: Context) -> WKWebView {
+        let webView = WKWebView()
+        if let url = URL(string: "https://riamodel.netlify.app") {
+            webView.load(URLRequest(url: url))
+        }
+        // Offline bundle alternative:
+        // if let html = Bundle.main.url(forResource: "ria", withExtension: "html") {
+        //     webView.loadFileURL(html, allowingReadAccessTo: html.deletingLastPathComponent())
+        // }
+        return webView
+    }
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}`,
+    },
+    desktop: {
+      label: 'Electron / Tauri',
+      title: 'Ship ria as a Windows, macOS, or Linux desktop app',
+      steps: [
+        'Download the source ZIP above and run npm install && npm run build to generate dist/.',
+        'With Electron, load either dist/index.html or https://riamodel.netlify.app inside a BrowserWindow.',
+        'With Tauri, set frontendDist: "../dist" in tauri.conf.json for a tiny ~5 MB native binary.',
+      ],
+      code: `// Electron main.js (with contextIsolation: true)
+const { app, BrowserWindow } = require('electron');
+
+function createWindow() {
+  const win = new BrowserWindow({
+    width: 1200,
+    height: 800,
+    webPreferences: { contextIsolation: true, nodeIntegration: false },
+  });
+  win.loadURL('https://riamodel.netlify.app');
+  // Or offline: win.loadFile('dist/index.html');
+}
+app.whenReady().then(createWindow);`,
+    },
+    flutter: {
+      label: 'Flutter WebView',
+      title: 'Embed ria in Flutter (Android & iOS)',
+      steps: [
+        'Add webview_flutter to pubspec.yaml: flutter pub add webview_flutter',
+        'Set JavaScriptMode.unrestricted so chat streaming and IndexedDB work properly.',
+        'Point the controller at https://riamodel.netlify.app or serve your exported ria-offline.html via rootBundle.',
+      ],
+      code: `import 'package:flutter/material.dart';
+import 'package:webview_flutter/webview_flutter.dart';
+
+class RiaScreen extends StatefulWidget {
+  const RiaScreen({super.key});
+  @override
+  State<RiaScreen> createState() => _RiaScreenState();
+}
+
+class _RiaScreenState extends State<RiaScreen> {
+  late final WebViewController _ctrl = WebViewController()
+    ..setJavaScriptMode(JavaScriptMode.unrestricted)
+    ..loadRequest(Uri.parse('https://riamodel.netlify.app'));
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        body: SafeArea(child: WebViewWidget(controller: _ctrl)),
+      );
+}`,
+    },
+    iframe: {
+      label: 'HTML iframe',
+      title: 'Embed ria directly into any website or CMS',
+      steps: [
+        'Paste the iframe snippet into any HTML page, Notion/WordPress block, or docs portal.',
+        'The mic permission allows optional voice dictation inside the embedded frame.',
+        'Or drop the downloaded single-file ria-offline.html directly onto static hosting with zero backend required.',
+      ],
+      code: `<iframe
+  src="https://riamodel.netlify.app"
+  title="ria Workspace"
+  allow="microphone; clipboard-write"
+  style="width: 100%; height: 680px; border: 1px solid #e2e8f0; border-radius: 12px;"
+></iframe>`,
+    },
+  };
+
+  const copyTutorialCode = async (tab: string, code: string) => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopiedTutorial(tab);
+      setTimeout(() => setCopiedTutorial(null), 1600);
+    } catch {
+      // Ignore clipboard failures
+    }
+  };
 
   useEffect(() => {
     initRiaWasm().then(setWasmReady);
@@ -366,6 +544,72 @@ export function SourceOfflineView({
           </div>
         )}
       </div>
+
+      {/* Packaging & WebView Integration Tutorials */}
+      <section className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+        <div className="space-y-1">
+          <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+            <BookOpen className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+            Packaging &amp; WebView integration tutorials
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Embed ria in Android, iOS, Desktop, Flutter, Python, Node.js, or static HTML—online through the Netlify proxy or 100% offline using the downloadable HTML bundle.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap gap-1.5 border-b border-slate-200 dark:border-slate-800 pb-3">
+          {(Object.keys(tutorials) as Array<keyof typeof tutorials>).map((key) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setTutorialTab(key)}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                tutorialTab === key
+                  ? 'bg-blue-600 text-white'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+              }`}
+            >
+              {tutorials[key].label}
+            </button>
+          ))}
+        </div>
+
+        {(() => {
+          const active = tutorials[tutorialTab];
+          return (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-white">{active.title}</h3>
+                <button
+                  type="button"
+                  onClick={() => copyTutorialCode(tutorialTab, active.code)}
+                  className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-md text-slate-700 dark:text-slate-200 hover:border-blue-500 whitespace-nowrap"
+                >
+                  {copiedTutorial === tutorialTab ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-500" />
+                      Copied
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      Copy code
+                    </>
+                  )}
+                </button>
+              </div>
+              <ol className="list-decimal list-inside space-y-1 text-xs text-slate-600 dark:text-slate-400">
+                {active.steps.map((step, idx) => (
+                  <li key={idx}>{step}</li>
+                ))}
+              </ol>
+              <div className="bg-slate-950 text-slate-200 rounded-lg p-4 overflow-x-auto">
+                <pre className="text-xs font-mono leading-relaxed">{active.code}</pre>
+              </div>
+            </div>
+          );
+        })()}
+      </section>
     </div>
   );
 }
