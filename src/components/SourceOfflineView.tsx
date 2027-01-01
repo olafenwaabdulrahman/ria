@@ -15,7 +15,9 @@ import {
   downloadOfflineHtml,
   downloadRiaSourceZip,
   getOpenSourceManifest,
+  type ExportResult,
 } from '../lib/sourceExporter';
+import type { RiaBrainWeights } from '../lib/riaBrain';
 import { idbStore } from '../lib/indexedDb';
 import { initRiaWasm } from '../lib/riaLocalEngine';
 import type {
@@ -27,10 +29,14 @@ import type {
 interface SourceOfflineViewProps {
   releases: SourceReleaseItem[];
   isSignedIn: boolean;
+  isAdmin?: boolean;
+  latestCloudVersion?: string | null;
   availableModels: RiaBrainManifest[];
   downloadedModels: DownloadedModelMeta[];
   cloudPictureCount: number;
   activeLocalVersion: string | null;
+  activeBrain?: RiaBrainWeights | null;
+  onLoadLocalModel?: (version: string) => Promise<RiaBrainWeights | null>;
   onDownloadModel: (manifest: RiaBrainManifest) => Promise<void>;
   onDeleteDownloadedModel: (version: string) => Promise<void>;
   onSelectModelForChat: (version: string) => Promise<void>;
@@ -46,16 +52,20 @@ function formatBytes(bytes: number): string {
 export function SourceOfflineView({
   releases,
   isSignedIn,
+  isAdmin = false,
+  latestCloudVersion = null,
   availableModels,
   downloadedModels,
   cloudPictureCount,
   activeLocalVersion,
+  activeBrain,
+  onLoadLocalModel,
   onDownloadModel,
   onDeleteDownloadedModel,
   onSelectModelForChat,
   onPublishRelease,
 }: SourceOfflineViewProps) {
-  const manifest = getOpenSourceManifest();
+  const manifest = getOpenSourceManifest(activeBrain);
   const [selectedPath, setSelectedPath] = useState(manifest[0].path);
   const [wasmReady, setWasmReady] = useState<boolean | null>(null);
   const [idbBytes, setIdbBytes] = useState<number>(0);
@@ -64,8 +74,58 @@ export function SourceOfflineView({
   const [publishing, setPublishing] = useState(false);
   const [downloadingVer, setDownloadingVer] = useState<string | null>(null);
   const [modelNotice, setModelNotice] = useState<string | null>(null);
+  const [exportBusy, setExportBusy] = useState<'html' | 'zip' | null>(null);
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const [lastExport, setLastExport] = useState<ExportResult | null>(null);
   const [tutorialTab, setTutorialTab] = useState<'node' | 'python' | 'android' | 'ios' | 'desktop' | 'flutter' | 'iframe'>('node');
   const [copiedTutorial, setCopiedTutorial] = useState<string | null>(null);
+
+  const resolveWeightsForExport = async (): Promise<RiaBrainWeights | null> => {
+    const allowedSet = new Set(availableModels.filter((m) => m.offlineDownloadable).map((m) => m.version));
+    if (activeBrain && (isAdmin || allowedSet.has(activeBrain.version))) return activeBrain;
+    if (onLoadLocalModel) {
+      const targetVer =
+        (activeLocalVersion && (isAdmin || allowedSet.has(activeLocalVersion)) ? activeLocalVersion : null) ||
+        downloadedModels.find((d) => isAdmin || allowedSet.has(d.version))?.version;
+      if (targetVer) {
+        const loaded = await onLoadLocalModel(targetVer);
+        if (loaded) return loaded;
+      }
+    }
+    return null;
+  };
+
+  const handleDownloadOfflineHtml = async () => {
+    setExportBusy('html');
+    setExportNotice(null);
+    try {
+      const w = await resolveWeightsForExport();
+      const res = downloadOfflineHtml(w);
+      setLastExport(res);
+      setExportNotice(`Prepared ${res.filename} (${formatBytes(res.sizeBytes)}) with embedded ria-core v${res.version} weights.`);
+    } catch (err) {
+      setExportNotice(err instanceof Error ? err.message : 'Failed to generate offline HTML.');
+    } finally {
+      setExportBusy(null);
+    }
+  };
+
+  const handleDownloadSourceZip = async () => {
+    setExportBusy('zip');
+    setExportNotice(null);
+    try {
+      const w = await resolveWeightsForExport();
+      const res = await downloadRiaSourceZip(w);
+      setLastExport(res);
+      setExportNotice(
+        `Prepared ${res.filename} (${formatBytes(res.sizeBytes)}, ${res.fileCount || 7} files incl. weights & standalone HTML).`
+      );
+    } catch (err) {
+      setExportNotice(err instanceof Error ? err.message : 'Failed to generate source ZIP.');
+    } finally {
+      setExportBusy(null);
+    }
+  };
 
   const tutorials: Record<
     typeof tutorialTab,
@@ -249,10 +309,14 @@ class _RiaScreenState extends State<RiaScreen> {
   const selectedFile = manifest.find((f) => f.path === selectedPath) || manifest[0];
   const downloadedByVersion = new Map(downloadedModels.map((m) => [m.version, m]));
 
-  // Merge cloud manifests + any locally-only downloaded versions so users always see every model
+  // Only Admin-approved offline models are offered for new cloud-to-offline downloads;
+  // already-downloaded local IndexedDB copies remain listed so the user can still open or delete them.
   const mergedVersions = new Map<string, { manifest?: RiaBrainManifest; downloaded?: DownloadedModelMeta }>();
   for (const m of availableModels) {
-    mergedVersions.set(m.version, { manifest: m, downloaded: downloadedByVersion.get(m.version) });
+    const localCopy = downloadedByVersion.get(m.version);
+    if (m.offlineDownloadable || localCopy || isAdmin) {
+      mergedVersions.set(m.version, { manifest: m, downloaded: localCopy });
+    }
   }
   for (const d of downloadedModels) {
     if (!mergedVersions.has(d.version)) {
@@ -304,22 +368,41 @@ class _RiaScreenState extends State<RiaScreen> {
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={downloadOfflineHtml}
-            className="h-9 px-4 inline-flex items-center gap-1.5 text-xs font-medium bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 hover:border-blue-500 rounded-lg text-slate-800 dark:text-slate-100 whitespace-nowrap"
+            disabled={exportBusy !== null}
+            onClick={handleDownloadOfflineHtml}
+            className="h-9 px-4 inline-flex items-center gap-1.5 text-xs font-medium bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 hover:border-blue-500 rounded-lg text-slate-800 dark:text-slate-100 whitespace-nowrap disabled:opacity-60"
           >
-            <FileCode className="w-3.5 h-3.5" />
-            Download offline HTML
+            {exportBusy === 'html' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileCode className="w-3.5 h-3.5" />}
+            {exportBusy === 'html' ? 'Bundling HTML...' : 'Download offline HTML'}
           </button>
           <button
             type="button"
-            onClick={downloadRiaSourceZip}
-            className="h-9 px-4 inline-flex items-center gap-1.5 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg whitespace-nowrap"
+            disabled={exportBusy !== null}
+            onClick={handleDownloadSourceZip}
+            className="h-9 px-4 inline-flex items-center gap-1.5 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg whitespace-nowrap disabled:opacity-60"
           >
-            <Download className="w-3.5 h-3.5" />
-            Download source ZIP
+            {exportBusy === 'zip' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+            {exportBusy === 'zip' ? 'Building ZIP...' : 'Download source ZIP'}
           </button>
         </div>
       </div>
+
+      {(exportNotice || lastExport) && (
+        <div className="px-4 py-3 rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 flex flex-wrap items-center justify-between gap-3 text-xs text-blue-900 dark:text-blue-200">
+          <span>{exportNotice}</span>
+          {lastExport && (
+            <a
+              href={lastExport.url}
+              download={lastExport.filename}
+              rel="noopener"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white font-medium whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Save {lastExport.filename}
+            </a>
+          )}
+        </div>
+      )}
 
       {/* Downloadable ria-core Models (IndexedDB) */}
       <section className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
@@ -330,7 +413,7 @@ class _RiaScreenState extends State<RiaScreen> {
               Downloadable ria-core models (IndexedDB)
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Models are NOT loaded on startup so the frontend stays lightweight and fast. Downloading is optional—you can always use the Cloud Brain or download one or more versions to switch between inside Chat.
+              Cloud Brain automatically runs on the latest version{latestCloudVersion ? ` (v${latestCloudVersion})` : ''}. Below are the versions authorized by Admin for offline download into IndexedDB.
             </p>
           </div>
           <span className="text-xs text-slate-500 tabular-nums whitespace-nowrap">
@@ -347,8 +430,8 @@ class _RiaScreenState extends State<RiaScreen> {
         {modelRows.length === 0 ? (
           <div className="py-8 text-center text-sm text-slate-500 border border-dashed border-slate-200 dark:border-slate-800 rounded-lg">
             {isSignedIn
-              ? 'No cloud model checkpoints have been published yet. Ask the Admin to train & deploy a version in Training Platform.'
-              : 'Sign in to browse and download published ria-core model versions.'}
+              ? 'No model versions are enabled for offline download right now. Cloud Brain runs on the latest model automatically; ask Admin to allow an offline version in Training Platform.'
+              : 'Sign in to view Admin-approved ria-core versions available for offline download.'}
           </div>
         ) : (
           <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
@@ -372,7 +455,9 @@ class _RiaScreenState extends State<RiaScreen> {
                       <span className="text-[11px] font-medium text-slate-500">
                         {isDownloaded
                           ? `Downloaded · ${formatBytes(estBytes || 0)}`
-                          : `Cloud only · ${entry.manifest?.shardCount || 1} shard(s)`}
+                          : entry.manifest?.offlineDownloadable
+                            ? `Offline approved · ${entry.manifest?.shardCount || 1} shard(s)`
+                            : `Admin preview only · ${entry.manifest?.shardCount || 1} shard(s)`}
                       </span>
                       {isActive && (
                         <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">

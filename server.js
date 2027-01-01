@@ -561,6 +561,150 @@ function analyzeFileContent(name, content, mimeType = "") {
   return { name, kind, lines, words, chars, keyTerms, summary, details };
 }
 
+// src/lib/riaDictionary.ts
+var CORE_DICTIONARY_WEIGHTS = {
+  algorithm: "A step-by-step set of rules or instructions used to solve a problem or perform a calculation.",
+  api: "Application Programming Interface \u2014 a defined contract that lets two software programs communicate.",
+  array: "An ordered collection of items stored sequentially and accessed by index.",
+  async: "Non-blocking execution that lets a program keep running while waiting for a slow operation.",
+  attention: "A neural mechanism that lets a model weigh which words or features matter most in context.",
+  authentication: "Verifying who a user or service is, typically with a password, token, or cryptographic key.",
+  authorization: "Checking what an authenticated user or service is allowed to access or modify.",
+  backend: "The server-side part of an app responsible for logic, databases, security, and APIs.",
+  bigram: "A sequence of two consecutive words used to estimate next-word probability.",
+  binary: "A base-2 number system using only 0 and 1, representing data at the hardware level.",
+  browser: "Software that fetches, renders, and executes web pages and client-side apps.",
+  cache: "Temporary fast storage that keeps frequently used data ready to avoid repeating work.",
+  class: "A reusable blueprint in programming that bundles data and behavior into objects.",
+  cloud: "Remote servers accessed over the internet for hosting, storage, and computation.",
+  compiler: "A tool that translates source code into machine code or another runnable target language.",
+  compression: "Encoding data using fewer bits so it stores or transfers faster.",
+  consolidation: "Reviewing and connecting learned memories or weights to form stronger insights.",
+  context: "The surrounding words, history, or facts that clarify what a prompt means.",
+  cosine: "A similarity score measuring the angle between two vectors, ranging from -1 to 1.",
+  cpu: "Central Processing Unit \u2014 the main processor that executes program instructions.",
+  css: "Cascading Style Sheets \u2014 the language used to control layout, colors, and typography on the web.",
+  database: "An organized system for storing, querying, and updating structured or document data.",
+  deployment: "Publishing an application to a live server so users can access it.",
+  dictionary: "A mapping of words or terms to their concise definitions and meanings.",
+  embedding: "A numeric vector representing the semantic meaning of a word, sentence, or image.",
+  encryption: "Scrambling data with a secret key so only authorized parties can read it.",
+  endpoint: "A specific URL path on an API server that accepts requests and returns responses.",
+  entropy: "A measure of uncertainty or randomness across a set of probabilities.",
+  epoch: "One complete pass through the entire training dataset during model training.",
+  firestore: "A serverless cloud NoSQL document database designed for real-time sync across clients.",
+  frontend: "The visible, interactive user interface running inside a browser or device.",
+  function: "A reusable block of code that takes inputs, runs logic, and returns an output.",
+  gradient: "The slope of the loss function showing how to adjust neural weights to reduce error.",
+  hash: "A fixed-length fingerprint computed from input data, commonly used for lookup or security.",
+  html: "HyperText Markup Language \u2014 the structural markup defining elements on a web page.",
+  http: "HyperText Transfer Protocol \u2014 the request/response protocol used across the web.",
+  inference: "Running a trained model on a new prompt to produce an answer or prediction.",
+  intent: "The underlying goal behind a user prompt, such as asking, coding, or drawing.",
+  javascript: "A versatile programming language that runs in browsers and servers.",
+  json: "JavaScript Object Notation \u2014 a lightweight text format for structured data exchange.",
+  latency: "The delay between sending a request and receiving its first or complete response.",
+  learning: "Adjusting model weights or memory based on examples, corrections, or feedback.",
+  llm: "Large Language Model \u2014 a neural model trained to understand and generate human language.",
+  loss: "A numeric score measuring how far a model prediction is from the expected target.",
+  memory: "Stored facts, preferences, or context recalled to keep responses consistent over time.",
+  metadata: "Descriptive information about data, such as size, version, timestamp, or author.",
+  model: "A mathematical structure with learned weights used to make predictions or generate text.",
+  multimodal: "Capable of understanding or generating more than one data type, such as text, images, and files.",
+  network: "Connected nodes or layers that pass signals or data between each other.",
+  neural: "Inspired by interconnected neurons that transform weighted inputs into outputs.",
+  ngram: "A contiguous sequence of N words used for fast statistical language modeling.",
+  offline: "Working locally on a device without requiring an active internet connection.",
+  optimization: "Tuning code, memory, or model weights to run faster with fewer resources.",
+  parameter: "A single learned numerical weight or bias stored inside a model.",
+  palette: "A coordinated set of colors chosen for an image, design, or interface.",
+  probability: "A number from 0 to 1 expressing how likely an event or token is to occur.",
+  prompt: "The input message, question, or instruction given to a model.",
+  quantization: "Representing float weights with smaller integers (like Int8/Int4) to cut RAM and storage.",
+  ram: "Random Access Memory \u2014 fast working memory used while programs and models actively run.",
+  recursion: "A technique where a function calls itself to solve smaller subproblems.",
+  render: "Either drawing a visual/UI on screen, or a cloud hosting platform that runs web services.",
+  request: "A message sent by a client to a server asking for data or an action.",
+  response: "The reply returned by a server or model after processing a request.",
+  routing: "Directing an incoming URL or prompt to the right handler or strategy.",
+  sandbox: "An isolated environment that restricts untrusted code or previews from harming the host app.",
+  schema: "A formal description of the fields, types, and constraints allowed in stored data.",
+  server: "A computer or process that listens for client requests and returns responses.",
+  shard: "A smaller split chunk of a larger file or dataset so it fits within size limits.",
+  softmax: "A math function that converts raw scores into probabilities that sum to 1.",
+  streaming: "Sending output progressively chunk-by-chunk so users see results immediately.",
+  svg: "Scalable Vector Graphics \u2014 XML-based artwork that stays sharp at any screen size.",
+  syntax: "The grammar rules that govern valid statements in a programming or spoken language.",
+  temperature: "A sampling control that adjusts how predictable or varied generated words are.",
+  token: "A small unit of text (a word, subword, or character group) processed by a language model.",
+  training: "The process of teaching a model by updating its weights from example data.",
+  trigram: "A sequence of three consecutive words used for richer next-word prediction.",
+  typescript: "A typed superset of JavaScript that catches bugs before code runs.",
+  vector: "A list of numbers representing magnitude, direction, or semantic features.",
+  vocabulary: "The full set of unique words or tokens recognized by a language model.",
+  wasm: "WebAssembly \u2014 a compact binary format that runs fast, near-native code inside browsers.",
+  weight: "A learned numeric value controlling how strongly an input influences a model output."
+};
+var MAX_DICTIONARY_ENTRIES = 320;
+function normalizeCustomDictionary(raw) {
+  if (!raw) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const term = k.trim().toLowerCase().slice(0, 40);
+    const def = String(v || "").trim().slice(0, 280);
+    if (term.length >= 2 && def.length >= 4) out[term] = def;
+  }
+  return out;
+}
+function buildDictionaryWeights(samples, customEntries) {
+  const dict = {
+    ...CORE_DICTIONARY_WEIGHTS,
+    ...normalizeCustomDictionary(customEntries)
+  };
+  const defPattern = /\b([a-z][a-z0-9_-]{2,24})\s+(?:is|means|refers to)\s+([^.!?\n]{14,140}[.!?]?)/gi;
+  for (const s of samples) {
+    if (Object.keys(dict).length >= MAX_DICTIONARY_ENTRIES) break;
+    const text = s.response.replace(/```[\s\S]*?```/g, " ").replace(/\*\*/g, "");
+    let m;
+    while ((m = defPattern.exec(text)) !== null) {
+      const term = m[1].toLowerCase().trim();
+      const def = m[2].trim().replace(/\s+/g, " ");
+      if (!dict[term] && term.length >= 3 && !/^(this|that|there|here|what|which|when|where|who|how|why|it|they|you|we|ria|my|our|your|also|just|even|still|only|not|very|more|most|each|some|both|many|such)$/.test(term) && def.length >= 14) {
+        dict[term] = def.endsWith(".") || def.endsWith("!") || def.endsWith("?") ? def : `${def}.`;
+        if (Object.keys(dict).length >= MAX_DICTIONARY_ENTRIES) break;
+      }
+    }
+  }
+  return dict;
+}
+function lookupDictionaryDefinition(prompt, dictionary, synonyms) {
+  const source = dictionary && Object.keys(dictionary).length > 0 ? dictionary : CORE_DICTIONARY_WEIGHTS;
+  const lower = prompt.toLowerCase().trim().replace(/[?!.,;:]+$/g, "");
+  const resolveKey = (rawKey) => {
+    const key = rawKey.toLowerCase();
+    if (source[key]) return key;
+    if (key.endsWith("s") && source[key.slice(0, -1)]) return key.slice(0, -1);
+    if (synonyms) {
+      for (const [canonical, alts] of Object.entries(synonyms)) {
+        if (alts.includes(key) && source[canonical]) return canonical;
+      }
+    }
+    return null;
+  };
+  const explicit = lower.match(
+    /^(?:define|definition of|meaning of|what does|what is(?: a| an| the)?|explain(?: the word| the term)?|tell me the meaning of)\s+([a-z][a-z0-9_-]{1,28})(?:\s+mean)?$/
+  );
+  if (explicit) {
+    const matched = resolveKey(explicit[1]);
+    if (matched) return { term: matched, definition: source[matched] };
+  }
+  if (/^[a-z][a-z0-9_-]{2,24}$/.test(lower)) {
+    const matched = resolveKey(lower);
+    if (matched) return { term: matched, definition: source[matched] };
+  }
+  return null;
+}
+
 // src/lib/riaThinking.ts
 var STOPWORDS2 = /* @__PURE__ */ new Set([
   "the",
@@ -777,20 +921,24 @@ function understandPrompt(prompt) {
   const qMatch = lower.match(/^(what|why|how|when|where|who|which|can|could|should|is|are|do|does)\b/);
   const questionWord = qMatch ? qMatch[1] : null;
   let fileExt = null;
-  if (/\b(csv|spreadsheet|table file)\b/.test(lower)) fileExt = "csv";
+  if (/\b(\.pdf|pdf)\b/.test(lower)) fileExt = "pdf";
+  else if (/\b(\.doc|\.docx|word doc|word document|doc file)\b/.test(lower)) fileExt = "doc";
+  else if (/\b(\.txt|text file|plain text|txt file|note file)\b/.test(lower)) fileExt = "txt";
+  else if (/\b(\.png|png file|png image)\b/.test(lower)) fileExt = "png";
+  else if (/\b(csv|spreadsheet|table file)\b/.test(lower)) fileExt = "csv";
   else if (/\bjson\b/.test(lower)) fileExt = "json";
-  else if (/\b(html|webpage|web page|landing page|website)\b/.test(lower)) fileExt = "html";
-  else if (/\bcss\b/.test(lower) && /\b(file|style|snippet|sheet|button|card|theme)\b/.test(lower)) fileExt = "css";
+  else if (/\b(\.html|html|webpage|web page|landing page|website)\b/.test(lower)) fileExt = "html";
+  else if (/\b(\.css|css)\b/.test(lower) && /\b(file|style|snippet|sheet|button|card|theme|image|export|create|make|generate)\b/.test(lower)) fileExt = "css";
   else if (/\b(typescript|\.ts)\b/.test(lower) && /\b(file|script|module|function|code)\b/.test(lower)) fileExt = "ts";
-  else if (/\b(javascript|\.js|script)\b/.test(lower) && /\b(file|script|module|function|code)\b/.test(lower)) fileExt = "js";
+  else if (/\b(javascript|\.js|js file|script)\b/.test(lower) && /\b(file|script|module|function|code|create|make|generate)\b/.test(lower)) fileExt = "js";
   else if (/\b(markdown|\.md|readme|report doc)\b/.test(lower)) fileExt = "md";
-  else if (/\bsvg\b/.test(lower) && /\b(file|export|code)\b/.test(lower)) fileExt = "svg";
-  const wantsVisual = /(draw|create|generate|make|render|design|sketch|paint|illustrate|show)\s+(?:me\s+)?(?:an?\s+)?(?:[a-z]+\s+){0,2}(image|visual|svg|diagram|illustration|picture|art|poster|banner|logo|chart|icon|card|landscape|scene|graph)/i.test(
+  else if (/\b(\.svg|svg)\b/.test(lower) && /\b(file|export|code|create|make|generate|save)\b/.test(lower)) fileExt = "svg";
+  const wantsVisual = fileExt !== "png" && /(draw|create|generate|make|render|design|sketch|paint|illustrate|show)\s+(?:me\s+)?(?:an?\s+)?(?:[a-z]+\s+){0,2}(image|visual|svg|diagram|illustration|picture|art|poster|banner|logo|chart|icon|card|landscape|scene|graph)/i.test(
     lower
   );
-  const wantsFile = !wantsVisual && /(create|generate|write|build|export|make|produce)\s+(?:me\s+)?(?:an?\s+)?(?:[a-z]+\s+){0,2}(file|csv|json|html|webpage|web page|landing page|markdown|md|readme|stylesheet|css file|document|report)/i.test(
+  const wantsFile = !wantsVisual && (Boolean(fileExt && /\b(create|generate|write|build|export|make|produce|save|send|convert)\b/i.test(lower)) || /(create|generate|write|build|export|make|produce|save|send)\s+(?:me\s+)?(?:an?\s+)?(?:[a-z]+\s+){0,2}(file|pdf|doc|docx|word|txt|text|png|csv|json|html|webpage|web page|landing page|markdown|md|readme|stylesheet|css|js|javascript|svg|document|report)/i.test(
     lower
-  );
+  ));
   const wantsCode = !wantsFile && /(write|create|build|show|give|implement|code|function|snippet|class|algorithm|example)\b/i.test(lower) && /\b(code|javascript|typescript|python|html|css|sql|react|function|api|fetch|loop|sort|array|component|script)\b/i.test(
     lower
   );
@@ -891,18 +1039,45 @@ function synthesizeIntelligentResponse(opts) {
   const top2 = rankedKnowledge[1];
   const hasRichBrain = Boolean(brain && brain.knowledge.length > 0);
   const isGreeting = understanding.intentType === "greeting";
-  if (isGreeting && (!top1 || top1.score < 0.55 || temperature >= 0.35)) {
+  if (isGreeting && (!top1 || top1.score < 0.72 || rng() < 0.85)) {
     const greetings = [
       "Hey! Good to hear from you. What are we thinking through today?",
       "Hello! I am ria \u2014 ready to reason through questions, analyze files or images, or create something new.",
       "Hi there! Ask me a question, share an image or file, or tell me what you want to build.",
-      "Good to see you! I am listening \u2014 what would you like to explore or create?"
+      "Good to see you! I am listening \u2014 what would you like to explore or create?",
+      "Hey there! Bring me an idea, a word to define, or a visual to create."
     ];
-    const extra = brain && brain.vocab && brain.vocab.length > 20 && thinkingLevel === "high" ? ` My current brain holds ${brain.knowledge.length} learned concept(s) and ${brain.vocab.length.toLocaleString()} vocabulary token(s).` : "";
+    const extra = brain && brain.vocab && brain.vocab.length > 20 && (thinkingLevel === "high" || rng() < 0.4) ? ` My current brain holds ${brain.knowledge.length} learned concept(s) and ${brain.vocab.length.toLocaleString()} vocabulary token(s).` : "";
     reasoningSteps.push("Generated varied greeting from dialog policy.");
     return {
       text: pickOne(greetings, rng) + extra,
       confidence: 0.92,
+      isUnknown: false,
+      reasoningSteps,
+      strategy: "exact_match",
+      temperature
+    };
+  }
+  const dictHit = lookupDictionaryDefinition(prompt, brain?.dictionary);
+  if (dictHit && (!top1 || top1.score < 0.65)) {
+    const dictLeads = [
+      `**${dictHit.term}** \u2014 ${dictHit.definition}`,
+      `Here is the definition of **${dictHit.term}**: ${dictHit.definition}`,
+      `From my dictionary weights, **${dictHit.term}** means: ${dictHit.definition}`,
+      `In plain terms, **${dictHit.term}** is defined as: ${dictHit.definition}`
+    ];
+    const vocabFollow = brain ? generateFromLearnedModel(brain, [dictHit.term, ...understanding.topics], {
+      maxWords: 16,
+      temperature: Math.max(0.45, temperature),
+      seed: opts.seed
+    }) : "";
+    const extraNote = vocabFollow && !vocabFollow.toLowerCase().includes(dictHit.definition.slice(0, 18).toLowerCase()) && (thinkingLevel === "high" || rng() < 0.5) ? `
+
+*Related context:* ${vocabFollow}` : "";
+    reasoningSteps.push(`Resolved "${dictHit.term}" from dictionary weights.`);
+    return {
+      text: `${pickOne(dictLeads, rng)}${extraNote}`,
+      confidence: 0.88,
       isUnknown: false,
       reasoningSteps,
       strategy: "exact_match",
@@ -949,37 +1124,62 @@ function synthesizeIntelligentResponse(opts) {
     const base = top1.item.response.trim();
     const isCode = /```/.test(base);
     let text = base;
-    if (!isCode && top2 && top2.score >= 0.28 && top2.item.response !== top1.item.response && (thinkingLevel === "high" || temperature >= 0.72)) {
-      const relatedSentences = splitSentences(top2.item.response);
-      if (relatedSentences.length > 0) {
-        const insight = pickOne(relatedSentences, rng);
-        const connectors = [
-          "\n\n**Related angle from my training:** ",
-          "\n\n**Connecting another learned idea:** ",
-          "\n\n**Worth noting alongside this:** "
-        ];
-        text = `${base}${pickOne(connectors, rng)}${insight}`;
-        reasoningSteps.push(
-          `Blended top knowledge "${top1.item.intent}" (${top1.score.toFixed(2)}) with related "${top2.item.intent}" (${top2.score.toFixed(2)}).`
-        );
-      }
-    } else if (!isCode && temperature >= 0.6 && understanding.intentType !== "code_gen") {
+    const effectiveTemp = Math.max(0.45, temperature);
+    if (!isCode && understanding.intentType !== "code_gen") {
       const sents = splitSentences(base);
       if (sents.length >= 3 && understanding.formatHints.wantsShort) {
         text = sents.slice(0, 2).join(" ");
         reasoningSteps.push("Condensed answer to match concise prompt intent.");
-      } else if (sents.length >= 2 && temperature >= 0.72) {
+      } else {
         const openers = [
           "Looking at what I have learned: ",
-          "Here is how I think about that \u2014 ",
-          "From my perspective: ",
-          "In short, based on my training: "
+          "Here is my take on that \u2014 ",
+          "From my trained knowledge: ",
+          "To put it clearly: ",
+          "Based on my weights: "
         ];
-        text = `${pickOne(openers, rng)}${base}`;
-        reasoningSteps.push("Applied high-temperature creative framing.");
+        const closers = [
+          "",
+          "\n\nAsk me to dive deeper, compare angles, or create a file/visual for this.",
+          "\n\nI can also rephrase this or connect it to a related topic if you want."
+        ];
+        const chosenOpener = pickOne(openers, rng);
+        const chosenBody = sents.length >= 3 && rng() < 0.35 ? [sents[0], ...sents.slice(1).sort(() => rng() - 0.5)].join(" ") : base;
+        text = `${chosenOpener}${chosenBody}`;
+        if (top2 && top2.score >= 0.22 && top2.item.response !== top1.item.response && rng() < 0.7) {
+          const relatedSentences = splitSentences(top2.item.response);
+          if (relatedSentences.length > 0) {
+            const insight = pickOne(relatedSentences, rng);
+            const connectors = [
+              "\n\n**Related angle from my training:** ",
+              "\n\n**Connecting another learned idea:** ",
+              "\n\n**Worth noting alongside this:** "
+            ];
+            text += `${pickOne(connectors, rng)}${insight}`;
+            reasoningSteps.push(
+              `Blended top knowledge "${top1.item.intent}" (${top1.score.toFixed(2)}) with related "${top2.item.intent}" (${top2.score.toFixed(2)}).`
+            );
+          }
+        } else if (brain && rng() < 0.55) {
+          const genLine = generateFromLearnedModel(brain, understanding.topics, {
+            maxWords: 16,
+            temperature: effectiveTemp,
+            seed: opts.seed
+          });
+          if (genLine && genLine.length > 18 && !text.toLowerCase().includes(genLine.slice(0, 16).toLowerCase())) {
+            text += `
+
+*Additional thought:* ${genLine}`;
+            reasoningSteps.push("Added varied n-gram continuation at same thinking level.");
+          } else {
+            text += pickOne(closers, rng);
+          }
+        } else {
+          reasoningSteps.push(`Strong match on "${top1.item.intent}" (score ${top1.score.toFixed(2)}) with varied framing.`);
+        }
       }
     } else {
-      reasoningSteps.push(`Strong match on "${top1.item.intent}" (score ${top1.score.toFixed(2)}).`);
+      reasoningSteps.push(`Strong code/structured match on "${top1.item.intent}" (score ${top1.score.toFixed(2)}).`);
     }
     return {
       text,
@@ -1287,8 +1487,62 @@ export function ${fnName}(input: string[]): ${topicTitle.replace(/\s+/g, "") || 
       content
     };
   }
-  if (ext === "svg") {
+  if (ext === "txt") {
+    const bodyLines = relevant.length > 0 ? relevant.map((r) => `[${r.intent.toUpperCase()}]
+${r.response}`) : understanding.topics.length > 0 ? understanding.topics.map((t) => `- ${t.charAt(0).toUpperCase() + t.slice(1)}: notes prepared for ${topicTitle}.`) : ["Created natively by ria."];
+    return {
+      name: `${slug}.txt`,
+      mimeType: "text/plain",
+      content: `${topicTitle}
+${"=".repeat(Math.max(12, topicTitle.length))}
+Prompt: ${prompt}
+Created: ${(/* @__PURE__ */ new Date()).toISOString()}
+
+${bodyLines.join("\n\n")}
+`
+    };
+  }
+  if (ext === "pdf") {
+    const bodyLines = relevant.length > 0 ? relevant.map((r) => `${r.intent.toUpperCase()}
+${r.response}`) : understanding.topics.length > 0 ? understanding.topics.map((t) => `${t.charAt(0).toUpperCase() + t.slice(1)}: Structured overview and practical details for ${topicTitle}.`) : ["Structured PDF document generated natively by ria."];
+    return {
+      name: `${slug}.pdf`,
+      mimeType: "application/pdf",
+      content: `Prompt: ${prompt}
+Date: ${(/* @__PURE__ */ new Date()).toLocaleDateString()}
+
+${bodyLines.join("\n\n")}
+`
+    };
+  }
+  if (ext === "doc") {
+    const bodyHtml = (relevant.length > 0 ? relevant.map((r) => `<h2>${escapeXml(r.intent)}</h2><p>${escapeXml(r.response).replace(/\n/g, "<br/>")}</p>`) : understanding.topics.map((t) => `<h2>${escapeXml(t.charAt(0).toUpperCase() + t.slice(1))}</h2><p>Notes and key points for ${escapeXml(t)} in ${escapeXml(topicTitle)}.</p>`)).join("\n");
+    const docHtml = `<!DOCTYPE html>
+<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">
+<head>
+  <meta charset="utf-8" />
+  <title>${escapeXml(topicTitle)}</title>
+  <style>
+    body { font-family: Calibri, Arial, sans-serif; color: #0f172a; line-height: 1.6; margin: 32px; }
+    h1 { color: ${dark}; border-bottom: 2px solid ${primary}; padding-bottom: 6px; }
+    h2 { color: ${primary}; margin-top: 18px; }
+    p { font-size: 11pt; }
+    .meta { color: #64748b; font-size: 9.5pt; margin-bottom: 18px; }
+  </style>
+</head>
+<body>
+  <h1>${escapeXml(topicTitle)}</h1>
+  <p class="meta">Prompt: ${escapeXml(prompt)} | Created by ria${brain ? ` v${escapeXml(brain.version)}` : ""}</p>
+  ${bodyHtml || "<p>Generated natively by ria.</p>"}
+</body>
+</html>`;
+    return { name: `${slug}.doc`, mimeType: "application/msword", content: docHtml };
+  }
+  if (ext === "svg" || ext === "png") {
     const visual = synthesizeCreativeSvg(prompt, { seed: options.seed, learnedWords: brain?.vocab });
+    if (ext === "png") {
+      return { name: `${slug}.png`, mimeType: "image/png", content: visual.svg };
+    }
     return { name: `${slug}.svg`, mimeType: "image/svg+xml", content: visual.svg };
   }
   const cardsHtml = (understanding.topics.length > 0 ? understanding.topics.slice(0, 3) : ["Overview", "Highlights", "Next Steps"]).map(
@@ -1334,6 +1588,168 @@ ${cardsHtml}
 </body>
 </html>`;
   return { name: `${slug}.html`, mimeType: "text/html", content: html };
+}
+function editAttachedFile(prompt, file, brain) {
+  const lower = prompt.toLowerCase();
+  const isEditIntent = /\b(edit|modify|update|change|replace|rewrite|add|append|insert|improve|polish|clean|format|fix|convert|turn|export|save as|make it)\b/.test(
+    lower
+  );
+  if (!isEditIntent || !file.content || !file.content.trim()) return null;
+  const understanding = understandPrompt(prompt);
+  const [dark, primary, light] = resolvePalette(understanding.colors, lower, createRng());
+  const baseName = file.name.replace(/\.[^.]+$/, "").replace(/[^a-zA-Z0-9_-]/g, "_") || "ria_edited";
+  const origExt = (file.name.split(".").pop() || "txt").toLowerCase();
+  let targetExt = understanding.formatHints.fileExt || origExt;
+  if (!["txt", "doc", "pdf", "html", "css", "js", "ts", "svg", "png", "md", "json", "csv"].includes(targetExt)) {
+    targetExt = origExt === "htm" ? "html" : "txt";
+  }
+  let next = file.content;
+  const changes = [];
+  const replaceMatch = prompt.match(/replace\s+["']?([^"']+?)["']?\s+(?:with|to)\s+["']?([^"']+?)["']?(?:$|[.!])/i);
+  if (replaceMatch) {
+    const [, fromText, toText] = replaceMatch;
+    if (fromText && next.toLowerCase().includes(fromText.toLowerCase())) {
+      const escaped = fromText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      next = next.replace(new RegExp(escaped, "gi"), toText);
+      changes.push(`replaced "${fromText}" with "${toText}"`);
+    }
+  }
+  const titleMatch = prompt.match(/(?:title|heading)\s+(?:to|as)\s+["']?([^"'\n.]{2,80})["']?/i);
+  if (titleMatch) {
+    const newTitle = titleMatch[1].trim();
+    if (origExt === "html" || origExt === "htm") {
+      next = next.replace(/<title>[\s\S]*?<\/title>/i, `<title>${escapeXml(newTitle)}</title>`);
+      next = next.replace(/<h1([^>]*)>[\s\S]*?<\/h1>/i, `<h1$1>${escapeXml(newTitle)}</h1>`);
+      changes.push(`updated title to "${newTitle}"`);
+    }
+  }
+  if ((origExt === "html" || origExt === "htm") && /\b(dark|night|theme|style|modern|responsive|footer|color)\b/.test(lower)) {
+    if (/\b(dark|night)\b/.test(lower)) {
+      const darkStyle = `<style data-ria-edit="dark">body{background:#0b0f17!important;color:#f1f5f9!important}header{background:linear-gradient(135deg,${dark},${primary})!important;color:#fff!important}.card,section,article{background:#111827!important;color:#e2e8f0!important;border-color:#1e293b!important}a{color:${light}!important}</style>`;
+      next = /<\/head>/i.test(next) ? next.replace(/<\/head>/i, `${darkStyle}
+</head>`) : `${darkStyle}
+${next}`;
+      changes.push("applied dark theme styling");
+    } else if (understanding.colors.length > 0) {
+      const colorStyle = `<style data-ria-edit="palette">header,.hero{background:linear-gradient(135deg,${dark},${primary})!important;color:#fff!important}a,h1,h2{color:${primary}}</style>`;
+      next = /<\/head>/i.test(next) ? next.replace(/<\/head>/i, `${colorStyle}
+</head>`) : `${colorStyle}
+${next}`;
+      changes.push(`updated palette (${understanding.colors.join(", ")})`);
+    }
+    if (/\bfooter\b/.test(lower) && !/<footer\b/i.test(next)) {
+      const footer = `<footer style="padding:24px;text-align:center;font-size:13px;opacity:.75;">Edited with ria${brain ? ` v${escapeXml(brain.version)}` : ""}</footer>`;
+      next = /<\/body>/i.test(next) ? next.replace(/<\/body>/i, `${footer}
+</body>`) : `${next}
+${footer}`;
+      changes.push("added footer section");
+    }
+  } else if (origExt === "css" && /\b(dark|theme|responsive|minify|clean|color)\b/.test(lower)) {
+    if (/\bminify\b/.test(lower)) {
+      next = next.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\s+/g, " ").replace(/\s*([{}:;,])\s*/g, "$1").trim();
+      changes.push("minified CSS");
+    } else if (understanding.colors.length > 0 || /\bdark\b/.test(lower)) {
+      next = `:root {
+  --ria-dark: ${dark};
+  --ria-primary: ${primary};
+  --ria-light: ${light};
+}
+
+${next}`;
+      changes.push("added theme color variables");
+    }
+  } else if ((origExt === "js" || origExt === "ts") && /\b(comment|header|clean|strict|export)\b/.test(lower)) {
+    if (!next.trimStart().startsWith("//") && !next.trimStart().startsWith("/*")) {
+      next = `// Edited by ria${brain ? ` v${brain.version}` : ""} \u2014 ${(/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}
+'use strict';
+
+${next}`;
+      changes.push("added header comment and strict mode");
+    }
+  }
+  const appendMatch = prompt.match(/(?:add|append|insert)(?:\s+line|\s+note|\s+text)?[:\s]+["']?([^"'\n]{3,300})["']?$/i);
+  if (appendMatch && !/\b(dark|footer|title|comment|theme|color)\b/i.test(appendMatch[1])) {
+    const addition = appendMatch[1].trim();
+    if (origExt === "html" || origExt === "htm") {
+      const snippet = `<p>${escapeXml(addition)}</p>`;
+      next = /<\/body>/i.test(next) ? next.replace(/<\/body>/i, `${snippet}
+</body>`) : `${next}
+${snippet}`;
+    } else {
+      next = `${next.trimEnd()}
+
+${addition}
+`;
+    }
+    changes.push("appended requested content");
+  }
+  const plain = next.replace(/<style[\s\S]*?<\/style>/gi, "").replace(/<script[\s\S]*?<\/script>/gi, "").replace(/<[^>]+>/g, " ").replace(/\s{2,}/g, " ").trim();
+  let mimeType = file.mimeType || "text/plain";
+  let outName = `${baseName}_edited.${targetExt}`;
+  if (targetExt === "txt") {
+    if (origExt === "html" || origExt === "htm" || origExt === "doc") next = plain;
+    mimeType = "text/plain";
+    if (origExt !== "txt") changes.push("converted to plain .txt");
+  } else if (targetExt === "pdf") {
+    next = plain || next;
+    mimeType = "application/pdf";
+    if (origExt !== "pdf") changes.push("formatted for .pdf download");
+  } else if (targetExt === "doc") {
+    if (origExt !== "doc" && !/<!doctype\s+html/i.test(next)) {
+      next = `<!DOCTYPE html><html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word"><head><meta charset="utf-8"><title>${escapeXml(baseName)}</title><style>body{font-family:Calibri,Arial,sans-serif;line-height:1.55;margin:28px;color:#0f172a}h1{color:${primary}}</style></head><body><h1>${escapeXml(baseName.replace(/_/g, " "))}</h1><p>${escapeXml(plain || next).replace(/\n/g, "<br/>")}</p></body></html>`;
+    }
+    mimeType = "application/msword";
+    if (origExt !== "doc") changes.push("converted to Word .doc");
+  } else if (targetExt === "html") {
+    if (origExt !== "html" && origExt !== "htm") {
+      next = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeXml(baseName)}</title><style>body{font-family:system-ui,sans-serif;margin:0;padding:40px 24px;background:#f8fafc;color:#0f172a}main{max-width:820px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:28px}pre{white-space:pre-wrap;line-height:1.6}</style></head><body><main><h1>${escapeXml(baseName.replace(/_/g, " "))}</h1><pre>${escapeXml(next)}</pre></main></body></html>`;
+      changes.push("wrapped in previewable .html");
+    }
+    mimeType = "text/html";
+  } else if (targetExt === "css") {
+    if (origExt === "svg") {
+      const encoded = encodeURIComponent(next).replace(/'/g, "%27");
+      next = `.ria-asset {
+  display: inline-block;
+  width: 100%;
+  min-height: 220px;
+  background: url("data:image/svg+xml,${encoded}") center / contain no-repeat;
+}
+`;
+      changes.push("converted SVG to CSS background snippet");
+    }
+    mimeType = "text/css";
+  } else if (targetExt === "svg") {
+    mimeType = "image/svg+xml";
+  } else if (targetExt === "png") {
+    if (!next.trim().startsWith("<svg")) {
+      const visual = synthesizeCreativeSvg(baseName.replace(/_/g, " "), { learnedWords: brain?.vocab });
+      next = visual.svg;
+    }
+    mimeType = "image/png";
+    changes.push("prepared for .png export");
+  } else if (targetExt === "js") {
+    mimeType = "text/javascript";
+  } else if (targetExt === "ts") {
+    mimeType = "text/plain";
+  } else if (targetExt === "json") {
+    mimeType = "application/json";
+  } else if (targetExt === "csv") {
+    mimeType = "text/csv";
+  } else if (targetExt === "md") {
+    mimeType = "text/markdown";
+  }
+  if (changes.length === 0) {
+    next = `${next.trimEnd()}
+`;
+    changes.push("cleaned whitespace and prepared updated copy");
+  }
+  return {
+    name: outName,
+    mimeType,
+    content: next,
+    summary: `Edited **${file.name}** \u2192 **${outName}** (${changes.join("; ")}).`
+  };
 }
 
 // src/lib/riaConsolidation.ts
@@ -1449,6 +1865,18 @@ function extractTopics(text) {
   }
   return out;
 }
+function extractSvgTraits(svg = "") {
+  const colorMatches = svg.match(/#[0-9a-fA-F]{3,6}\b/g) || [];
+  const colors = Array.from(new Set(colorMatches.map((c) => c.toLowerCase()))).slice(0, 4);
+  const shapes = [];
+  if (/<circle\b/i.test(svg)) shapes.push("circles");
+  if (/<rect\b/i.test(svg)) shapes.push("rectangles");
+  if (/<polygon\b/i.test(svg)) shapes.push("polygons");
+  if (/<path\b/i.test(svg)) shapes.push("curves");
+  if (/<linearGradient|<radialGradient/i.test(svg)) shapes.push("gradients");
+  if (/<text\b/i.test(svg)) shapes.push("typography");
+  return { colors, shapes };
+}
 function pickKeySentence(text) {
   const clean = text.replace(/```[\s\S]*?```/g, " ").replace(/\s+/g, " ").trim();
   const sents = clean.split(/(?<=[.!?])\s+/).map((s) => s.trim()).filter((s) => s.length >= 24 && s.length <= 220);
@@ -1465,13 +1893,19 @@ function stableInsightId(prompt) {
 function consolidateBrainSnapshot(brain, options = {}) {
   const startedAt = performance.now();
   const maxNewBridges = Math.max(1, Math.min(6, options.maxNewBridges ?? 3));
+  const pictures = options.pictures || [];
   const baseEntries = brain.knowledge.filter((k) => k.intent !== "self_reflection");
   const existingPrompts = /* @__PURE__ */ new Set([
     ...brain.knowledge.map((k) => k.prompt.toLowerCase().trim()),
     ...options.existingInsightPrompts ? Array.from(options.existingInsightPrompts) : []
   ]);
-  const topicCache = baseEntries.map((k) => extractTopics(`${k.intent} ${k.prompt} ${k.response.slice(0, 320)}`));
   const candidates = [];
+  const topicCache = baseEntries.map((k) => extractTopics(`${k.intent} ${k.prompt} ${k.response.slice(0, 320)}`));
+  const textTemplates = [
+    (s, s1, s2) => `Connecting **${s.join(", ")}**: ${s1} Alongside that, ${s2.charAt(0).toLowerCase()}${s2.slice(1)}`,
+    (s, s1, s2) => `A fresh link across **${s.join(", ")}** \u2014 ${s1} Seen together: ${s2}`,
+    (s, s1, s2) => `Synthesizing **${s.join(", ")}**: ${s1} Meanwhile, ${s2.charAt(0).toLowerCase()}${s2.slice(1)}`
+  ];
   for (let i = 0; i < baseEntries.length && i < 120; i++) {
     const ti = topicCache[i];
     if (ti.size < 2) continue;
@@ -1489,13 +1923,53 @@ function consolidateBrainSnapshot(brain, options = {}) {
       const s1 = pickKeySentence(baseEntries[i].response);
       const s2 = pickKeySentence(baseEntries[j].response);
       if (!s1 || !s2 || s1 === s2) continue;
-      const response = `Connecting **${shared.slice(0, 3).join(", ")}**: ${s1} Meanwhile, ${s2.charAt(0).toLowerCase()}${s2.slice(1)}`;
+      const template = textTemplates[Math.floor(Math.random() * textTemplates.length)];
       candidates.push({
-        score: shared.length,
+        score: shared.length + Math.random() * 0.45,
         prompt: pairPrompt.slice(0, 300),
-        response: response.slice(0, 1200),
+        response: template(shared.slice(0, 3), s1, s2).slice(0, 1200),
         label: `${baseEntries[i].intent} \u2194 ${baseEntries[j].intent}`,
-        sharedTopics: shared.slice(0, 4)
+        sharedTopics: shared.slice(0, 4),
+        modality: "text"
+      });
+    }
+  }
+  const visualOpeners = [
+    "Visual pattern insight:",
+    "From inspecting trained imagery:",
+    "Cross-modal visual reflection:"
+  ];
+  for (let p = 0; p < pictures.length && p < 40; p++) {
+    const pic = pictures[p];
+    const traits = extractSvgTraits(pic.svg);
+    const picTopics = extractTopics(`${pic.title} ${pic.tags} ${pic.description || ""}`);
+    const traitSummary = [
+      traits.colors.length ? `palette (${traits.colors.join(", ")})` : "",
+      traits.shapes.length ? `geometry (${traits.shapes.join(", ")})` : ""
+    ].filter(Boolean).join(" and ");
+    let matchedEntry = null;
+    let sharedWithPic = [];
+    for (let i = 0; i < baseEntries.length && i < 80; i++) {
+      const overlap = [];
+      picTopics.forEach((tok) => {
+        if (topicCache[i].has(tok)) overlap.push(tok);
+      });
+      if (overlap.length > sharedWithPic.length) {
+        sharedWithPic = overlap;
+        matchedEntry = baseEntries[i];
+      }
+    }
+    const promptText = matchedEntry ? `How should ria visualize ${matchedEntry.intent.replace(/_/g, " ")} inspired by "${pic.title}"?` : `What visual style defines "${pic.title}" for future image synthesis?`;
+    if (!existingPrompts.has(promptText.toLowerCase())) {
+      const opener = visualOpeners[Math.floor(Math.random() * visualOpeners.length)];
+      const body = matchedEntry ? `${opener} Pair the visual style of **${pic.title}**${traitSummary ? ` using ${traitSummary}` : ""} when explaining **${matchedEntry.intent.replace(/_/g, " ")}**. Key concept: ${pickKeySentence(matchedEntry.response)}` : `${opener} **${pic.title}** (${pic.tags || "custom artwork"})${traitSummary ? ` relies on ${traitSummary}` : ""}. ${pic.description || "Reuse these balanced shapes and colors when generating related diagrams or posters."}`;
+      candidates.push({
+        score: (matchedEntry ? 2.4 + sharedWithPic.length : 1.9) + Math.random() * 0.55,
+        prompt: promptText.slice(0, 300),
+        response: body.slice(0, 1200),
+        label: matchedEntry ? `visual: ${pic.title} \u2194 ${matchedEntry.intent}` : `visual: ${pic.title}`,
+        sharedTopics: (sharedWithPic.length ? sharedWithPic : [...traits.shapes.slice(0, 2), ...Array.from(picTopics).slice(0, 2)]).slice(0, 4),
+        modality: "image"
       });
     }
   }
@@ -1507,15 +1981,23 @@ function consolidateBrainSnapshot(brain, options = {}) {
     response: c.response,
     label: c.label,
     sharedTopics: c.sharedTopics,
-    score: c.score,
+    score: Number(c.score.toFixed(2)),
+    modality: c.modality,
     createdAt: now
   }));
-  const insights = newBridges.map((b) => `Proposed ${b.label} (${b.sharedTopics.slice(0, 2).join(", ")})`);
+  const visualInsightsAdded = newBridges.filter((b) => b.modality === "image").length;
+  const insights = newBridges.map(
+    (b) => `${b.modality === "image" ? "Image thought" : "Proposed"} ${b.label} (${b.sharedTopics.slice(0, 2).join(", ")})`
+  );
   const vocabCounts = /* @__PURE__ */ new Map();
   const bigramCounts = /* @__PURE__ */ new Map();
   const trigramCounts = /* @__PURE__ */ new Map();
-  for (const k of brain.knowledge) {
-    const toks = tokenizeFast(k.response.slice(0, 1200));
+  const textSources = [
+    ...brain.knowledge.map((k) => k.response.slice(0, 1200)),
+    ...pictures.map((p) => `${p.title} ${p.tags} ${p.description || ""}`)
+  ];
+  for (const src of textSources) {
+    const toks = tokenizeFast(src);
     for (let i = 0; i < toks.length; i++) {
       const w = toks[i];
       vocabCounts.set(w, (vocabCounts.get(w) || 0) + 1);
@@ -1541,6 +2023,7 @@ function consolidateBrainSnapshot(brain, options = {}) {
     }
   }
   brain.vocab = Array.from(vocabCounts.entries()).sort((a, b) => b[1] - a[1]).slice(0, MAX_VOCAB).map(([w]) => w);
+  brain.dictionary = buildDictionaryWeights(brain.knowledge);
   const packTransitions = (source, limit) => {
     const out = {};
     const ranked = Array.from(source.entries()).map(([k, m]) => ({ k, total: Array.from(m.values()).reduce((s, v) => s + v, 0), m })).sort((a, b) => b.total - a.total).slice(0, limit);
@@ -1555,9 +2038,11 @@ function consolidateBrainSnapshot(brain, options = {}) {
   return {
     newBridges,
     newBridgesAdded: newBridges.length,
+    visualInsightsAdded,
     vocabSize: brain.vocab.length,
     ngramKeys: Object.keys(brain.ngrams).length,
     trigramKeys: Object.keys(brain.trigrams).length,
+    dictionarySize: Object.keys(brain.dictionary).length,
     elapsedMs,
     insights
   };
@@ -1921,36 +2406,6 @@ function checkAndConsumeRateLimit(entry, estimatedPromptTokens) {
   entry.tokenBuckets.push({ ts: now, tokens: estimatedPromptTokens });
   return { allowed: true, remainingRpm: Math.max(0, entry.rpmLimit - entry.requestTimestamps.length) };
 }
-function extractGeneratedFiles(markdown) {
-  const files = [];
-  const regex = /```([a-zA-Z0-9_+-]+)?\s+(?:file|filename)=["']?([a-zA-Z0-9_.\-/]+)["']?\n([\s\S]*?)```/g;
-  let match;
-  while ((match = regex.exec(markdown)) !== null) {
-    const lang = (match[1] || "txt").toLowerCase();
-    const rawName = match[2].split("/").pop() || `artifact.${lang}`;
-    const safeName = rawName.replace(/[^a-zA-Z0-9_.-]/g, "_");
-    const content = match[3].trimEnd();
-    const mimeMap = {
-      js: "application/javascript",
-      ts: "text/typescript",
-      tsx: "text/typescript",
-      json: "application/json",
-      html: "text/html",
-      css: "text/css",
-      csv: "text/csv",
-      md: "text/markdown",
-      svg: "image/svg+xml",
-      py: "text/x-python",
-      sql: "text/plain"
-    };
-    files.push({
-      name: safeName,
-      mimeType: mimeMap[lang] || "text/plain",
-      content
-    });
-  }
-  return files;
-}
 function formatInteractionError(err) {
   const msg = err instanceof Error ? err.message : String(err);
   if (msg.includes("API_KEY_INVALID") || msg.includes("PERMISSION_DENIED") || msg.includes("403")) {
@@ -1977,6 +2432,7 @@ app.get("/api/health", (_req, res) => {
     lastConsolidationAt: consolidationState.lastRunAt ? new Date(consolidationState.lastRunAt).toISOString() : null,
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
     paystackConfigured: Boolean(process.env.PAYSTACK_SECRET_KEY),
+    paystackPublicKey: process.env.PAYSTACK_PUBLIC_KEY || "pk_live_744b0fe25fa9ba815187b596d19376cba7a9d3f0",
     timestamp: (/* @__PURE__ */ new Date()).toISOString()
   });
 });
@@ -2007,138 +2463,6 @@ var ChatBodySchema = z.object({
     })
   ).max(5).optional(),
   systemPrompt: z.string().max(4e3).optional()
-});
-app.post("/api/ria/chat", async (req, res) => {
-  const parsed = ChatBodySchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: "Invalid chat request payload.", details: parsed.error.flatten() });
-    return;
-  }
-  if (!process.env.GEMINI_API_KEY) {
-    res.status(503).json({
-      error: "GEMINI_API_KEY is not configured in server secrets. Switch to Local WASM mode or add GEMINI_API_KEY in Settings > Secrets."
-    });
-    return;
-  }
-  const startedAt = Date.now();
-  const { message, history = [], model, thinkingLevel, webSearch, memories = [], attachments = [], systemPrompt } = parsed.data;
-  const memoryBlock = memories.length > 0 ? `
-
-User learned memories (treat as trusted context):
-${memories.map((m) => `- ${m.title}: ${m.content}`).join("\n")}` : "";
-  const baseInstruction = [
-    "You are ria, a fast, precise, open-source multimodal AI built for web browsers and developers.",
-    'When the user asks you to create a downloadable file (code, markdown, CSV, JSON, HTML, SVG, SQL, etc.), wrap the file content in a fenced code block with filename="example.ext" right after the language identifier, e.g. ```html filename="index.html".',
-    "Be concise, structured, accurate, and helpful.",
-    systemPrompt ? `
-Custom user instructions:
-${systemPrompt}` : "",
-    memoryBlock
-  ].join(" ");
-  const userBlocks = [];
-  for (const att of attachments) {
-    if (att.kind === "image" && att.dataBase64) {
-      userBlocks.push({
-        type: "image",
-        mime_type: att.mimeType || "image/png",
-        data: att.dataBase64
-      });
-    } else if (att.kind === "audio" && att.dataBase64) {
-      userBlocks.push({
-        type: "audio",
-        mime_type: att.mimeType || "audio/webm",
-        data: att.dataBase64
-      });
-    } else if (att.kind === "document" && att.mimeType === "application/pdf" && att.dataBase64) {
-      userBlocks.push({
-        type: "document",
-        mime_type: "application/pdf",
-        data: att.dataBase64
-      });
-    } else if (att.textContent) {
-      userBlocks.push({
-        type: "text",
-        text: `[Attached file: ${att.name}]
-${att.textContent}`
-      });
-    }
-  }
-  userBlocks.push({ type: "text", text: message });
-  const inputSteps = [];
-  for (const turn of history.slice(-16)) {
-    if (turn.role === "user") {
-      inputSteps.push({ type: "user_input", content: [{ type: "text", text: turn.content }] });
-    } else {
-      inputSteps.push({ type: "model_output", content: [{ type: "text", text: turn.content }] });
-    }
-  }
-  if (inputSteps.length > 0) {
-    inputSteps.push({ type: "user_input", content: userBlocks });
-  }
-  try {
-    const requestPayload = {
-      model,
-      input: inputSteps.length > 0 ? inputSteps : userBlocks,
-      system_instruction: baseInstruction,
-      generation_config: {
-        thinking_level: model === "gemini-3.5-flash-lite" && thinkingLevel === "high" ? "medium" : thinkingLevel
-      },
-      store: false
-    };
-    if (webSearch) {
-      requestPayload.tools = [{ type: "google_search" }];
-    }
-    const interaction = await getAiClient().interactions.create(requestPayload);
-    const text = interaction.output_text || "";
-    const latencyMs = Date.now() - startedAt;
-    let thinkingSummary = "";
-    const citations = [];
-    const seenUrls = /* @__PURE__ */ new Set();
-    for (const step of interaction.steps ?? []) {
-      const s = step;
-      if (s.type === "thought" && Array.isArray(s.summary)) {
-        const piece = s.summary.filter((c) => c.type === "text" && typeof c.text === "string").map((c) => c.text).join("");
-        if (piece) thinkingSummary += (thinkingSummary ? "\n" : "") + piece;
-      }
-      if (s.type === "model_output" && Array.isArray(s.content)) {
-        for (const block of s.content) {
-          if (block.type === "text" && Array.isArray(block.annotations)) {
-            for (const ann of block.annotations) {
-              if (ann.type === "url_citation" && ann.url && !seenUrls.has(ann.url)) {
-                seenUrls.add(ann.url);
-                citations.push({ url: ann.url, title: ann.title });
-              }
-            }
-          }
-        }
-      }
-    }
-    const usageObj = interaction.usage;
-    const inputTokens = usageObj?.input_tokens ?? estimateTokens(baseInstruction + message + history.map((h) => h.content).join(""));
-    const outputTokens = usageObj?.output_tokens ?? estimateTokens(text);
-    const thinkingTokens = usageObj?.thought_tokens ?? estimateTokens(thinkingSummary);
-    const totalTokens = usageObj?.total_tokens ?? inputTokens + outputTokens + thinkingTokens;
-    const costUsd = calcCost(model, inputTokens, outputTokens, thinkingTokens);
-    const generatedFiles = extractGeneratedFiles(text);
-    res.json({
-      text,
-      model,
-      thinkingSummary,
-      citations,
-      generatedFiles,
-      tokens: {
-        input: inputTokens,
-        output: outputTokens,
-        thinking: thinkingTokens,
-        total: totalTokens
-      },
-      costUsd,
-      latencyMs
-    });
-  } catch (err) {
-    const { status, message: errMsg } = formatInteractionError(err);
-    res.status(status).json({ error: errMsg });
-  }
 });
 var TranscribeSchema = z.object({
   audioBase64: z.string().min(10).max(16e6),
@@ -2223,62 +2547,6 @@ app.post("/api/ria/tts", async (req, res) => {
       model: "gemini-3.8-flash-lite-tts",
       tokens: { input: inputTokens, output: outputTokens, thinking: 0, total: inputTokens + outputTokens },
       costUsd: calcCost("gemini-3.8-flash-lite-tts", inputTokens, outputTokens, 0),
-      latencyMs: Date.now() - startedAt
-    });
-  } catch (err) {
-    const { status, message } = formatInteractionError(err);
-    res.status(status).json({ error: message });
-  }
-});
-var VisualSchema = z.object({
-  prompt: z.string().min(2).max(1200)
-});
-app.post("/api/ria/visual", async (req, res) => {
-  const parsed = VisualSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: "Invalid visual prompt." });
-    return;
-  }
-  if (!process.env.GEMINI_API_KEY) {
-    res.status(503).json({ error: "GEMINI_API_KEY is not configured." });
-    return;
-  }
-  const startedAt = Date.now();
-  try {
-    const interaction = await getAiClient().interactions.create({
-      model: "gemini-helium",
-      input: `Create a clean, crisp, self-contained SVG illustration (viewBox="0 0 800 500") representing: "${parsed.data.prompt}". Use refined gradients, balanced geometric shapes, clean typography if helpful, and zero external images or scripts.`,
-      system_instruction: "Return valid JSON matching the requested schema. Do NOT include <script>, onload, onclick, or external href attributes inside the SVG.",
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: {
-          type: "object",
-          properties: {
-            title: { type: "string" },
-            description: { type: "string" },
-            svg: { type: "string" }
-          },
-          required: ["title", "description", "svg"]
-        }
-      },
-      store: false
-    });
-    const raw = JSON.parse((interaction.output_text || "{}").trim());
-    const cleanSvg = (raw.svg || "").replace(/<script[\s\S]*?<\/script>/gi, "").replace(/on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "").replace(/javascript:/gi, "");
-    if (!cleanSvg.includes("<svg")) {
-      res.status(502).json({ error: "Model did not return valid SVG markup." });
-      return;
-    }
-    const inputTokens = estimateTokens(parsed.data.prompt);
-    const outputTokens = estimateTokens(cleanSvg);
-    res.json({
-      title: raw.title || "Generated Visual",
-      description: raw.description || parsed.data.prompt,
-      svg: cleanSvg,
-      model: "gemini-helium",
-      tokens: { input: inputTokens, output: outputTokens, thinking: 0, total: inputTokens + outputTokens },
-      costUsd: calcCost("gemini-helium", inputTokens, outputTokens, 0),
       latencyMs: Date.now() - startedAt
     });
   } catch (err) {
@@ -2383,7 +2651,8 @@ function runServerConsolidation(maxNewBridges = 3) {
   ]);
   const result = consolidateBrainSnapshot(serverBrain, {
     maxNewBridges,
-    existingInsightPrompts
+    existingInsightPrompts,
+    pictures: serverPictures
   });
   consolidationState.cycles += 1;
   consolidationState.lastRunAt = Date.now();
@@ -2485,6 +2754,21 @@ async function fetchHuggingFaceWeights(weightsUrl) {
   }
   return null;
 }
+function sanitizeDictionaryPayload(raw, maxEntries = 220) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw)) {
+    if (count >= maxEntries) break;
+    const key = String(k || "").toLowerCase().trim().slice(0, 64);
+    const val = String(v || "").trim().slice(0, 420);
+    if (key.length >= 2 && val.length >= 6) {
+      out[key] = val;
+      count += 1;
+    }
+  }
+  return out;
+}
 function hydrateServerBrainPayload(version, assembled) {
   if (!Array.isArray(assembled.knowledge)) return null;
   return {
@@ -2492,6 +2776,7 @@ function hydrateServerBrainPayload(version, assembled) {
     vocab: Array.isArray(assembled.vocab) ? assembled.vocab.slice(0, 2200) : [],
     ngrams: assembled.ngrams && typeof assembled.ngrams === "object" ? assembled.ngrams : {},
     trigrams: assembled.trigrams && typeof assembled.trigrams === "object" ? assembled.trigrams : {},
+    dictionary: sanitizeDictionaryPayload(assembled.dictionary, 220),
     knowledge: assembled.knowledge.slice(0, 380).map((k) => ({
       intent: String(k.intent || "general").slice(0, 64),
       prompt: String(k.prompt || "").slice(0, 600),
@@ -2499,6 +2784,44 @@ function hydrateServerBrainPayload(version, assembled) {
     })),
     updatedAt: Date.now()
   };
+}
+function computeServerMemoryStats() {
+  const mem = process.memoryUsage();
+  const brainJsonBytes = serverBrain ? Buffer.byteLength(JSON.stringify(serverBrain), "utf8") : 0;
+  const pictureBytes = serverPictures.length > 0 ? Buffer.byteLength(JSON.stringify(serverPictures), "utf8") : 0;
+  return {
+    rssMb: Number((mem.rss / (1024 * 1024)).toFixed(1)),
+    heapUsedMb: Number((mem.heapUsed / (1024 * 1024)).toFixed(1)),
+    renderLimitMb: 512,
+    brainJsonBytes,
+    pictureBytes,
+    vocabSize: serverBrain?.vocab?.length || 0,
+    ngramKeys: serverBrain?.ngrams ? Object.keys(serverBrain.ngrams).length : 0,
+    trigramKeys: serverBrain?.trigrams ? Object.keys(serverBrain.trigrams).length : 0,
+    dictionaryCount: serverBrain?.dictionary ? Object.keys(serverBrain.dictionary).length : 0
+  };
+}
+function pruneServerNgramTable(table, maxKeys, maxEdgesPerKey) {
+  if (!table) return {};
+  const entries = Object.entries(table).map(([k, list]) => {
+    const trimmed = list.filter(([, cnt]) => cnt >= 1).sort((a, b) => b[1] - a[1]).slice(0, maxEdgesPerKey);
+    const total = trimmed.reduce((s, [, cnt]) => s + cnt, 0);
+    return { k, trimmed, total };
+  }).filter((e) => e.trimmed.length > 0).sort((a, b) => b.total - a.total).slice(0, maxKeys);
+  const out = {};
+  for (const e of entries) out[e.k] = e.trimmed;
+  return out;
+}
+function compareModelVersions(a, b) {
+  const segA = a.replace(/^v/i, "").split(/[^0-9]+/).filter(Boolean).map(Number);
+  const segB = b.replace(/^v/i, "").split(/[^0-9]+/).filter(Boolean).map(Number);
+  const len = Math.max(segA.length, segB.length);
+  for (let i = 0; i < len; i++) {
+    const na = segA[i] || 0;
+    const nb = segB[i] || 0;
+    if (na !== nb) return na - nb;
+  }
+  return a.localeCompare(b);
 }
 async function ensureServerBrain() {
   if (serverBrain && Date.now() - serverBrain.updatedAt < BRAIN_REFRESH_TTL_MS) {
@@ -2508,11 +2831,55 @@ async function ensureServerBrain() {
   inflightBrainFetch = (async () => {
     try {
       const { projectId, databaseId } = getFirebaseRestConfig();
-      const base = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents`;
-      const manifestRes = await fetch(`${base}/riaBrain/global`, { signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) });
-      if (!manifestRes.ok) return serverBrain;
-      const manifestDoc = await manifestRes.json();
-      const fields = manifestDoc.fields;
+      const docRoot = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents`;
+      const base = docRoot;
+      let chosenFields;
+      try {
+        const qRes = await fetch(`${docRoot}:runQuery`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            structuredQuery: {
+              from: [{ collectionId: "riaBrain" }],
+              where: {
+                fieldFilter: {
+                  field: { fieldPath: "isPublic" },
+                  op: "EQUAL",
+                  value: { booleanValue: true }
+                }
+              },
+              limit: 25
+            }
+          }),
+          signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS)
+        });
+        if (qRes.ok) {
+          const rows = await qRes.json();
+          const candidates = rows.map((r) => r.document).filter((d) => Boolean(d?.fields && fsBool(d.fields, "isPublic")));
+          if (candidates.length > 0) {
+            candidates.sort((a, b) => {
+              const verCmp = compareModelVersions(
+                fsStr(b.fields, "version") || "0.0.0",
+                fsStr(a.fields, "version") || "0.0.0"
+              );
+              if (verCmp !== 0) return verCmp;
+              const tA = Date.parse(a.updateTime || "") || 0;
+              const tB = Date.parse(b.updateTime || "") || 0;
+              if (tB !== tA) return tB - tA;
+              return (b.name || "").endsWith("/global") ? 1 : -1;
+            });
+            chosenFields = candidates[0]?.fields;
+          }
+        }
+      } catch {
+      }
+      if (!chosenFields) {
+        const manifestRes = await fetch(`${base}/riaBrain/global`, { signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) });
+        if (!manifestRes.ok) return serverBrain;
+        const manifestDoc = await manifestRes.json();
+        chosenFields = manifestDoc.fields;
+      }
+      const fields = chosenFields;
       if (!fields || !fsBool(fields, "isPublic")) return serverBrain;
       const version = fsStr(fields, "version") || "1.0.0";
       const storageBackend = fsStr(fields, "storageBackend");
@@ -2643,6 +3010,15 @@ app.post("/api/brain/sync", async (req, res) => {
     res.status(400).json({ error: "Invalid brain sync payload." });
     return;
   }
+  if (!body.force && serverBrain && compareModelVersions(body.version, serverBrain.version) < 0) {
+    res.json({
+      ok: true,
+      keptLatest: true,
+      version: serverBrain.version,
+      knowledgeCount: serverBrain.knowledge.length
+    });
+    return;
+  }
   const hydrated = hydrateServerBrainPayload(body.version, body);
   if (!hydrated) {
     res.status(400).json({ error: "Invalid brain knowledge entries." });
@@ -2670,6 +3046,81 @@ app.post("/api/brain/pictures-sync", async (req, res) => {
   serverPicturesFetchedAt = Date.now();
   res.json({ ok: true, count: serverPictures.length });
 });
+app.post("/api/brain/dictionary-sync", async (req, res) => {
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
+  await ensureServerBrain();
+  const body = req.body;
+  if (!body || !body.entries || typeof body.entries !== "object") {
+    res.status(400).json({ error: "Invalid dictionary payload." });
+    return;
+  }
+  const sourceDict = body.replace ? body.entries : { ...serverBrain?.dictionary || {}, ...body.entries };
+  const merged = sanitizeDictionaryPayload(sourceDict, 320);
+  let synonymCount = serverBrain?.synonyms ? Object.keys(serverBrain.synonyms).length : 0;
+  if (body.synonyms && typeof body.synonyms === "object") {
+    const cleanSyn = {};
+    for (const [k, list] of Object.entries(body.synonyms).slice(0, 120)) {
+      const key = String(k).toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 32);
+      if (!key || !Array.isArray(list)) continue;
+      const alts = Array.from(
+        new Set(
+          list.map((item) => String(item).toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 32)).filter((item) => item && item !== key)
+        )
+      ).slice(0, 12);
+      if (alts.length > 0) cleanSyn[key] = alts;
+    }
+    if (serverBrain) {
+      serverBrain.synonyms = cleanSyn;
+    }
+    synonymCount = Object.keys(cleanSyn).length;
+  }
+  if (serverBrain) {
+    serverBrain.dictionary = merged;
+    serverBrain.updatedAt = Date.now();
+  }
+  res.json({ ok: true, dictionaryCount: Object.keys(merged).length, synonymCount });
+});
+app.post("/api/brain/web-hits/decision", async (req, res) => {
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
+  const parsed = z.object({ id: z.string().min(1).max(120), decision: z.enum(["approve", "reject"]) }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid web hit decision payload." });
+    return;
+  }
+  const idx = pendingWebHits.findIndex((h) => h.id === parsed.data.id);
+  if (idx === -1) {
+    res.status(404).json({ error: "Web hit not found or already reviewed." });
+    return;
+  }
+  const [hit] = pendingWebHits.splice(idx, 1);
+  if (parsed.data.decision === "approve" && serverBrain) {
+    serverBrain.knowledge.unshift({
+      intent: "web_verified",
+      prompt: hit.query,
+      response: `${hit.snippet}
+
+Source: ${hit.title} (${hit.url})`
+    });
+    if (serverBrain.knowledge.length > 350) {
+      serverBrain.knowledge = serverBrain.knowledge.slice(0, 350);
+    }
+    serverBrain.updatedAt = Date.now();
+  } else if (parsed.data.decision === "reject") {
+    dismissedWebHitUrls.add(hit.url);
+    if (dismissedWebHitUrls.size > 120) {
+      const oldest = dismissedWebHitUrls.values().next().value;
+      if (oldest) dismissedWebHitUrls.delete(oldest);
+    }
+  }
+  res.json({
+    ok: true,
+    decision: parsed.data.decision,
+    hit,
+    pendingWebHits
+  });
+});
 app.get("/api/brain/status", async (req, res) => {
   const [user] = await Promise.all([
     verifyFirebaseIdToken(req),
@@ -2683,13 +3134,43 @@ app.get("/api/brain/status", async (req, res) => {
     knowledgeCount: serverBrain?.knowledge.length || 0,
     pictureCount: serverPictures.length,
     pendingInsightCount: consolidationState.pendingInsights.length,
-    consolidation: serializeConsolidationState(admin)
+    consolidation: serializeConsolidationState(admin),
+    ...admin ? { memory: computeServerMemoryStats(), pendingWebHits } : {}
+  });
+});
+app.post("/api/brain/optimize", async (req, res) => {
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
+  await Promise.all([ensureServerBrain(), ensureServerPictures()]);
+  if (!serverBrain) {
+    res.status(409).json({ error: "No published brain loaded to optimize yet." });
+    return;
+  }
+  const beforeBytes = Buffer.byteLength(JSON.stringify(serverBrain), "utf8");
+  serverBrain.vocab = Array.isArray(serverBrain.vocab) ? serverBrain.vocab.slice(0, 1200) : [];
+  serverBrain.ngrams = pruneServerNgramTable(serverBrain.ngrams, 900, 5);
+  serverBrain.trigrams = pruneServerNgramTable(serverBrain.trigrams, 750, 5);
+  serverBrain.dictionary = sanitizeDictionaryPayload(serverBrain.dictionary, 140);
+  serverBrain.updatedAt = Date.now();
+  const afterBytes = Buffer.byteLength(JSON.stringify(serverBrain), "utf8");
+  if (typeof globalThis.gc === "function") {
+    try {
+      globalThis.gc();
+    } catch {
+    }
+  }
+  res.json({
+    ok: true,
+    beforeBytes,
+    afterBytes,
+    savedBytes: Math.max(0, beforeBytes - afterBytes),
+    memory: computeServerMemoryStats()
   });
 });
 app.post("/api/brain/consolidate", async (req, res) => {
   const admin = await requireAdmin(req, res);
   if (!admin) return;
-  await ensureServerBrain();
+  await Promise.all([ensureServerBrain(), ensureServerPictures()]);
   if (!serverBrain || serverBrain.knowledge.length < 2) {
     res.status(409).json({ error: "No published brain loaded to consolidate yet." });
     return;
@@ -2706,7 +3187,8 @@ app.post("/api/brain/consolidate", async (req, res) => {
   res.json({
     ok: true,
     result,
-    consolidation: serializeConsolidationState(true)
+    consolidation: serializeConsolidationState(true),
+    memory: computeServerMemoryStats()
   });
 });
 var InsightDecisionSchema = z.object({
@@ -2734,7 +3216,7 @@ app.post("/api/brain/consolidate/decision", async (req, res) => {
       );
       if (!exists) {
         serverBrain.knowledge.push({
-          intent: "self_reflection",
+          intent: insight.modality === "image" ? "visual_reflection" : "self_reflection",
           prompt: insight.prompt,
           response: insight.response
         });
@@ -2803,10 +3285,132 @@ function serverSafeEvalArithmetic(expr) {
     return null;
   }
 }
+function stripHtmlTags(raw) {
+  return raw.replace(/<[^>]+>/g, "").replace(/&quot;/g, '"').replace(/&#039;/g, "'").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/\s+/g, " ").trim();
+}
+var MAX_PENDING_WEB_HITS = 30;
+var pendingWebHits = [];
+var dismissedWebHitUrls = /* @__PURE__ */ new Set();
+function queueWebHitForReview(hit) {
+  if (!hit.snippet || hit.snippet.length < 40) return;
+  if (dismissedWebHitUrls.has(hit.url)) return;
+  if (pendingWebHits.some((h) => h.url === hit.url)) return;
+  pendingWebHits.unshift({
+    ...hit,
+    id: `web_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    createdAt: Date.now()
+  });
+  if (pendingWebHits.length > MAX_PENDING_WEB_HITS) {
+    pendingWebHits.length = MAX_PENDING_WEB_HITS;
+  }
+}
+function expandSearchQueries(raw) {
+  const clean = raw.trim().replace(/[?!.]+$/g, "").slice(0, 200);
+  if (!clean) return [];
+  const core = clean.replace(
+    /^(?:what is|what are|who is|who was|tell me about|explain|define|can you explain|search for|look up|find info about|how does|how do|why is)\s+/i,
+    ""
+  ).replace(/\b(?:work|mean|exactly|please|simply|in detail)\b/gi, "").replace(/\s+/g, " ").trim();
+  const out = [clean];
+  if (core && core.length >= 2 && core.toLowerCase() !== clean.toLowerCase()) {
+    out.push(core);
+  }
+  return out;
+}
+async function runNativeWebSearch(query) {
+  const expanded = expandSearchQueries(query);
+  if (expanded.length === 0) return { snippets: [], citations: [] };
+  const primaryQuery = expanded[expanded.length - 1];
+  const snippets = [];
+  const citations = [];
+  const seenUrls = /* @__PURE__ */ new Set();
+  const pushResult = (title, snippet, url, source) => {
+    if (!url || !/^https:\/\//i.test(url) || seenUrls.has(url) || citations.length >= 5) return;
+    seenUrls.add(url);
+    const cleanTitle = stripHtmlTags(title).slice(0, 120) || url;
+    const cleanSnippet = stripHtmlTags(snippet).slice(0, 280);
+    if (cleanSnippet) {
+      snippets.push(`- **${cleanTitle}**: ${cleanSnippet}`);
+      if (citations.length < 2) {
+        queueWebHitForReview({
+          query: primaryQuery,
+          title: cleanTitle,
+          snippet: cleanSnippet,
+          url,
+          source
+        });
+      }
+    }
+    citations.push({ title: cleanTitle, url });
+  };
+  const fetchJsonWithTimeout = async (url, timeoutMs = 5e3) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const resp = await fetch(url, {
+        signal: controller.signal,
+        headers: {
+          Accept: "application/json",
+          "User-Agent": "ria-cloud-brain/1.0 (native-search)"
+        }
+      });
+      if (!resp.ok) return null;
+      return await resp.json();
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const fetches = [];
+  for (const q of expanded) {
+    const ddgUrl = `https://api.duckduckgo.com/?q=${encodeURIComponent(q)}&format=json&no_html=1&skip_disambig=1`;
+    const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(q)}&srlimit=3&utf8=&format=json&origin=*`;
+    fetches.push(fetchJsonWithTimeout(ddgUrl).then((data) => ({ kind: "ddg", data })));
+    fetches.push(fetchJsonWithTimeout(wikiUrl).then((data) => ({ kind: "wiki", data })));
+  }
+  const results = await Promise.all(fetches);
+  for (const r of results) {
+    if (r.kind !== "ddg" || !r.data) continue;
+    const ddgData = r.data;
+    const heading = typeof ddgData.Heading === "string" ? ddgData.Heading : "";
+    const abstractText = typeof ddgData.AbstractText === "string" ? ddgData.AbstractText : "";
+    const abstractUrl = typeof ddgData.AbstractURL === "string" ? ddgData.AbstractURL : "";
+    if (abstractText && abstractUrl) {
+      pushResult(heading || primaryQuery, abstractText, abstractUrl, "duckduckgo");
+    }
+    const related = Array.isArray(ddgData.RelatedTopics) ? ddgData.RelatedTopics : [];
+    for (const item of related) {
+      if (citations.length >= 5) break;
+      if (!item || typeof item !== "object") continue;
+      const obj = item;
+      if (typeof obj.Text === "string" && typeof obj.FirstURL === "string") {
+        const titlePart = obj.Text.split(" - ")[0] || obj.Text.slice(0, 60);
+        pushResult(titlePart, obj.Text, obj.FirstURL, "duckduckgo");
+      }
+    }
+  }
+  for (const r of results) {
+    if (r.kind !== "wiki" || !r.data || citations.length >= 5) continue;
+    const queryObj = r.data.query;
+    const searchItems = Array.isArray(queryObj?.search) ? queryObj.search : [];
+    for (const item of searchItems) {
+      if (citations.length >= 5) break;
+      if (!item || typeof item !== "object") continue;
+      const rec = item;
+      if (typeof rec.title === "string") {
+        const url = `https://en.wikipedia.org/wiki/${encodeURIComponent(rec.title.replace(/ /g, "_"))}`;
+        pushResult(rec.title, typeof rec.snippet === "string" ? rec.snippet : "", url, "wikipedia");
+      }
+    }
+  }
+  return { snippets, citations };
+}
 var BrainChatSchema = z.object({
   message: z.string().min(1).max(2e4),
   thinkingLevel: z.enum(["minimal", "low", "medium", "high"]).optional(),
   temperature: z.number().min(0.05).max(1.5).optional(),
+  webSearch: z.boolean().optional(),
   history: z.array(
     z.object({
       role: z.enum(["user", "assistant"]),
@@ -2876,13 +3480,13 @@ app.post("/api/brain/chat", async (req, res) => {
   if (understandPrompt(parsed.data.message).intentType === "visual_gen") {
     await ensureServerPictures();
   }
-  const { message, history = [], memories = [], attachments = [], thinkingLevel = "medium" } = parsed.data;
+  const { message, history = [], memories = [], attachments = [], thinkingLevel = "medium", webSearch = false } = parsed.data;
   const temperature = parsed.data.temperature ?? thinkingToTemperature(thinkingLevel);
   const chatHistory = history.map((h) => ({ role: h.role, content: h.content }));
   const modelName = serverBrain ? `ria-core-v${serverBrain.version}` : "ria-core-cloud";
   const understanding = understandPrompt(message);
   const thoughts = [
-    `Cloud Brain: ${modelName} \xB7 Intent: ${understanding.intentType} \xB7 Temp: ${temperature.toFixed(2)} (${thinkingLevel})`
+    `Cloud Brain: ${modelName} \xB7 Intent: ${understanding.intentType} \xB7 Temp: ${temperature.toFixed(2)} (${thinkingLevel})${webSearch ? " \xB7 Web Search: on" : ""}`
   ];
   const strippedMath = message.replace(/^(?:what is|calculate|compute|solve|=)\s+/i, "").replace(/\?$/, "").trim();
   const mathVal = serverSafeEvalArithmetic(strippedMath);
@@ -2928,7 +3532,28 @@ Computed natively by ria Cloud Brain from \`${strippedMath}\`.`;
     parts.push(`### File & Image Understanding
 ${notes.join("\n")}`);
   }
-  if (understanding.intentType === "file_gen") {
+  for (const a of attachments) {
+    if (a.textContent) {
+      const edited = editAttachedFile(
+        message,
+        { name: a.name, mimeType: a.mimeType, content: a.textContent },
+        serverBrain
+      );
+      if (edited) {
+        generatedFiles.push({
+          id: `file_${Date.now()}_${generatedFiles.length}`,
+          name: edited.name,
+          mimeType: edited.mimeType,
+          content: edited.content,
+          createdAt: Date.now()
+        });
+        parts.push(`${edited.summary} Use the download or preview button below.`);
+        thoughts.push(`Edited attached file "${a.name}" -> "${edited.name}".`);
+        break;
+      }
+    }
+  }
+  if (generatedFiles.length === 0 && understanding.intentType === "file_gen") {
     const created = synthesizeCreativeFile(message, serverBrain);
     generatedFiles.push({
       id: `file_${Date.now()}`,
@@ -2937,7 +3562,7 @@ ${notes.join("\n")}`);
       content: created.content,
       createdAt: Date.now()
     });
-    parts.push(`Created **${created.name}** tailored to your prompt. Use the download button below.`);
+    parts.push(`Created **${created.name}** tailored to your prompt. Use the download or preview button below.`);
     thoughts.push(`Synthesized downloadable file "${created.name}".`);
   }
   let visualSvg;
@@ -2959,7 +3584,8 @@ ${notes.join("\n")}`);
       parts.push(`Created visual **${created.title}**. Download it as SVG or PNG below.`);
     }
   }
-  if (attachments.length === 0 && generatedFiles.length === 0 && !visualSvg) {
+  const webSearchPromise = webSearch && generatedFiles.length === 0 && !visualSvg ? runNativeWebSearch(message) : Promise.resolve({ snippets: [], citations: [] });
+  if (!webSearch && attachments.length === 0 && generatedFiles.length === 0 && !visualSvg) {
     const multiTurn = resolveMultiTurnResponse(message, chatHistory);
     if (multiTurn) {
       thoughts.push(multiTurn.reason);
@@ -2983,6 +3609,7 @@ ${notes.join("\n")}`);
   let confidence = 0.85;
   let isUnknown = false;
   let strategy = "exact_match";
+  let citations = [];
   if (!visualSvg && generatedFiles.length === 0) {
     const contextualQuery = buildContextualQuery(message, chatHistory);
     const bestMem = memories.map((m) => ({ m, score: scoreLocalTokens(contextualQuery, `${m.title} ${m.content}`) })).sort((a, b) => b.score - a.score)[0];
@@ -3008,6 +3635,31 @@ ${notes.join("\n")}`);
       isUnknown = creative.isUnknown;
       strategy = creative.strategy;
     }
+    if (webSearch) {
+      const webResults = await webSearchPromise;
+      if (webResults.snippets.length > 0) {
+        citations = webResults.citations;
+        thoughts.push(`Native web search retrieved ${webResults.citations.length} source(s) via DuckDuckGo/Wikipedia.`);
+        const findingsBlock = `### Live Web Findings
+${webResults.snippets.join("\n")}`;
+        if (isUnknown) {
+          parts.length = 0;
+          parts.push(
+            `${findingsBlock}
+
+*Searched live with ria's native web lookup (DuckDuckGo & Wikipedia). Sources are linked below.*`
+          );
+          confidence = 0.78;
+          isUnknown = false;
+          strategy = "web_search";
+        } else {
+          parts.push(findingsBlock);
+        }
+      } else {
+        thoughts.push("Native web search returned no instant matches for this query.");
+        parts.push("*Live web search checked DuckDuckGo and Wikipedia but found no direct summary for this query.*");
+      }
+    }
   }
   const text = parts.join("\n\n");
   const input = estimateTokens(message + chatHistory.slice(-4).map((h) => h.content).join(" "));
@@ -3020,6 +3672,7 @@ ${notes.join("\n")}`);
     confidence,
     isUnknown,
     strategy,
+    citations,
     generatedFiles,
     visualSvg,
     tokens: { input, output, thinking, total: input + output + thinking },
@@ -3327,6 +3980,11 @@ var PaystackInitSchema = z.object({
   reference: z.string().regex(/^[a-zA-Z0-9_-]{6,100}$/).optional()
 });
 app.post("/api/paystack/initialize", async (req, res) => {
+  const authed = await verifyFirebaseIdToken(req);
+  if (!authed) {
+    res.status(401).json({ error: "Please sign in before starting Paystack checkout." });
+    return;
+  }
   const parsed = PaystackInitSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: "Invalid Paystack checkout payload." });
@@ -3334,15 +3992,19 @@ app.post("/api/paystack/initialize", async (req, res) => {
   }
   const reference = parsed.data.reference || `ria_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
   const secretKey = process.env.PAYSTACK_SECRET_KEY;
+  const publicKey = process.env.PAYSTACK_PUBLIC_KEY || "pk_live_744b0fe25fa9ba815187b596d19376cba7a9d3f0";
   if (!secretKey) {
     res.json({
       configured: false,
+      publicKey,
       reference,
       amountNgn: parsed.data.amountNgn,
       message: "PAYSTACK_SECRET_KEY is not configured in server secrets. Transaction recorded as pending checkout."
     });
     return;
   }
+  const originHeader = String(req.headers.origin || "").trim();
+  const safeCallback = /^https?:\/\//i.test(originHeader) && originHeader.length <= 200 ? `${originHeader.replace(/\/$/, "")}/` : process.env.APP_URL ? `${process.env.APP_URL.replace(/\/$/, "")}/` : void 0;
   try {
     const response = await fetch("https://api.paystack.co/transaction/initialize", {
       method: "POST",
@@ -3352,12 +4014,14 @@ app.post("/api/paystack/initialize", async (req, res) => {
         "Content-Type": "application/json"
       },
       body: JSON.stringify({
-        email: parsed.data.email,
+        email: authed.email || parsed.data.email,
         amount: Math.round(parsed.data.amountNgn * 100),
         // Paystack expects kobo
         currency: "NGN",
         reference,
+        ...safeCallback ? { callback_url: safeCallback } : {},
         metadata: {
+          uid: authed.uid,
           planId: parsed.data.planId,
           tokensCredited: parsed.data.tokensCredited
         }
@@ -3370,6 +4034,7 @@ app.post("/api/paystack/initialize", async (req, res) => {
     }
     res.json({
       configured: true,
+      publicKey,
       reference: data.data?.reference || reference,
       authorization_url: data.data?.authorization_url,
       access_code: data.data?.access_code
@@ -3379,6 +4044,11 @@ app.post("/api/paystack/initialize", async (req, res) => {
   }
 });
 app.get("/api/paystack/verify/:reference", async (req, res) => {
+  const authed = await verifyFirebaseIdToken(req);
+  if (!authed) {
+    res.status(401).json({ error: "Please sign in before verifying a payment." });
+    return;
+  }
   const reference = String(req.params.reference || "");
   if (!/^[a-zA-Z0-9_-]{6,100}$/.test(reference)) {
     res.status(400).json({ error: "Invalid transaction reference." });
@@ -3400,13 +4070,20 @@ app.get("/api/paystack/verify/:reference", async (req, res) => {
       headers: { Authorization: `Bearer ${secretKey}` }
     });
     const data = await response.json();
-    const txStatus = data.data?.status;
+    const txData = data.data;
+    if (txData?.metadata?.uid && txData.metadata.uid !== authed.uid) {
+      res.status(403).json({ error: "This transaction belongs to a different account." });
+      return;
+    }
+    const txStatus = txData?.status;
+    const isVerified = txStatus === "success" && (!txData?.currency || txData.currency === "NGN");
     res.json({
       configured: true,
-      verified: txStatus === "success",
-      status: txStatus === "success" ? "success" : txStatus === "failed" ? "failed" : "pending",
-      channel: data.data?.channel || "card",
-      amountNgn: (data.data?.amount || 0) / 100
+      verified: isVerified,
+      status: isVerified ? "success" : txStatus === "failed" ? "failed" : "pending",
+      channel: txData?.channel || "card",
+      amountNgn: (txData?.amount || 0) / 100,
+      currency: txData?.currency || "NGN"
     });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : "Paystack verification failed." });

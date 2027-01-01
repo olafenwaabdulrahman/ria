@@ -166,6 +166,7 @@ export interface RiaBrainManifest {
   notes: string;
   weightsUrl?: string;
   storageBackend?: 'firestore-shards' | 'firebase-storage' | 'cloudflare-r2' | 'supabase' | 'github-release' | 'huggingface' | 'custom-url';
+  offlineDownloadable?: boolean;
   updatedAt: number;
 }
 

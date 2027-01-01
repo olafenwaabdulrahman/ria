@@ -57,6 +57,8 @@ interface BrainStudioViewProps {
   isSignedIn: boolean;
   brain: RiaBrainWeights | null;
   manifest: RiaBrainManifest | null;
+  availableModels?: RiaBrainManifest[];
+  onToggleOfflineModel?: (manifest: RiaBrainManifest, allowOffline: boolean) => Promise<void>;
   trainingSamples: RiaTrainingSample[];
   pictureSamples: RiaPictureSample[];
   learningQueue: LearningQueueItem[];
@@ -103,6 +105,7 @@ interface BrainStudioViewProps {
     notes: string;
     storageBackend?: RiaBrainManifest['storageBackend'];
     weightsUrl?: string;
+    offlineDownloadable?: boolean;
     onProgress: (epoch: number, loss: number) => void;
   }) => Promise<RiaBrainWeights>;
   onSaveStorageSettings?: (
@@ -216,6 +219,8 @@ export function BrainStudioView({
   isSignedIn,
   brain,
   manifest,
+  availableModels = [],
+  onToggleOfflineModel,
   trainingSamples,
   pictureSamples,
   learningQueue,
@@ -414,6 +419,9 @@ export function BrainStudioView({
   });
   const [savingStorage, setSavingStorage] = useState(false);
   const [storageNotice, setStorageNotice] = useState<string | null>(null);
+  const [offlineOnDeploy, setOfflineOnDeploy] = useState(false);
+  const [togglingOfflineVer, setTogglingOfflineVer] = useState<string | null>(null);
+  const [offlinePolicyNotice, setOfflinePolicyNotice] = useState<string | null>(null);
   const [copiedFormat, setCopiedFormat] = useState<'jsonl' | 'json' | null>(null);
   const [isTraining, setIsTraining] = useState(false);
 
@@ -820,6 +828,7 @@ export function BrainStudioView({
         notes: notes.trim() || 'Admin cloud training checkpoint.',
         storageBackend,
         weightsUrl: weightsUrl.trim() || undefined,
+        offlineDownloadable: offlineOnDeploy,
         onProgress: (epoch, loss) => {
           setLiveLoss((prev) => [...prev, { epoch, loss }]);
         },
@@ -1597,6 +1606,15 @@ export function BrainStudioView({
                     className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
                   />
                 </div>
+                <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={offlineOnDeploy}
+                    onChange={(e) => setOfflineOnDeploy(e.target.checked)}
+                    className="rounded border-slate-300 dark:border-slate-600 accent-blue-600"
+                  />
+                  <span>Allow users to download this version offline</span>
+                </label>
                 {trainingSamples.length === 0 && (
                   <button
                     type="button"
@@ -1617,6 +1635,104 @@ export function BrainStudioView({
                 </button>
               </div>
             </div>
+          </div>
+
+          {/* Admin Offline Download Permissions Manager */}
+          <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                  Cloud Brain &amp; offline download permissions
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Cloud Brain automatically serves the latest published model{manifest ? ` (v${manifest.version})` : ''}. Enable only the specific versions users are permitted to download for offline use.
+                </p>
+              </div>
+              <span className="text-xs text-slate-500 tabular-nums whitespace-nowrap">
+                {availableModels.filter((m) => m.offlineDownloadable).length} / {availableModels.length} offline enabled
+              </span>
+            </div>
+
+            {offlinePolicyNotice && (
+              <div className="px-3 py-2 text-xs rounded-lg bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-blue-800 dark:text-blue-200">
+                {offlinePolicyNotice}
+              </div>
+            )}
+
+            {availableModels.length === 0 ? (
+              <div className="py-5 text-center text-xs text-slate-500 border border-dashed border-slate-200 dark:border-slate-800 rounded-lg">
+                Deploy a checkpoint above to manage offline download availability per version.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+                {availableModels.map((m, idx) => {
+                  const isLatest = manifest ? manifest.version === m.version : idx === 0;
+                  const allowed = Boolean(m.offlineDownloadable);
+                  const busy = togglingOfflineVer === m.version;
+                  return (
+                    <div
+                      key={m.version}
+                      className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 bg-white dark:bg-[#111827]"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-xs font-semibold text-slate-900 dark:text-white">
+                            ria-core v{m.version}
+                          </span>
+                          {isLatest && (
+                            <span className="text-[11px] font-medium text-blue-600 dark:text-blue-400">
+                              Latest on Cloud Brain
+                            </span>
+                          )}
+                          <span
+                            className={`text-[11px] font-medium ${
+                              allowed
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-slate-500 dark:text-slate-400'
+                            }`}
+                          >
+                            {allowed ? 'Offline downloadable' : 'Cloud only'}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-500 tabular-nums">
+                          {m.parameterCount.toLocaleString()} params · {m.qaCount.toLocaleString()} items
+                          {m.notes ? ` · ${m.notes}` : ''}
+                        </div>
+                      </div>
+                      {onToggleOfflineModel && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={async () => {
+                            setTogglingOfflineVer(m.version);
+                            setOfflinePolicyNotice(null);
+                            try {
+                              await onToggleOfflineModel(m, !allowed);
+                              setOfflinePolicyNotice(
+                                !allowed
+                                  ? `Enabled offline downloads for ria-core v${m.version}.`
+                                  : `Set ria-core v${m.version} to Cloud Brain only.`
+                              );
+                            } catch (err) {
+                              setOfflinePolicyNotice(err instanceof Error ? err.message : 'Failed to update permission.');
+                            } finally {
+                              setTogglingOfflineVer(null);
+                            }
+                          }}
+                          className={`h-8 px-3 text-xs font-medium rounded-md transition-colors whitespace-nowrap disabled:opacity-50 ${
+                            allowed
+                              ? 'border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                              : 'bg-blue-600 hover:bg-blue-700 text-white'
+                          }`}
+                        >
+                          {busy ? 'Saving...' : allowed ? 'Disable offline' : 'Allow offline'}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* Pre-deploy Accuracy Scorecard */}

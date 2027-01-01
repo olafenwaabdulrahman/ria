@@ -163,6 +163,7 @@
         "notes": { "type": "string", "maxLength": 1000 },
         "weightsUrl": { "type": "string", "maxLength": 500 },
         "storageBackend": { "type": "string", "enum": ["firestore-shards", "firebase-storage", "cloudflare-r2", "supabase", "github-release", "huggingface", "custom-url"] },
+        "offlineDownloadable": { "type": "boolean" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["version", "architecture", "epochs", "finalLoss", "lossHistory", "vocabSize", "parameterCount", "ngramCount", "qaCount", "shardCount", "trainedBy", "isPublic", "notes", "updatedAt"]

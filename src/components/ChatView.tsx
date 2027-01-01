@@ -414,7 +414,11 @@ export function ChatView({
   const [chatSearch, setChatSearch] = useState('');
   const [previewFileId, setPreviewFileId] = useState<string | null>(null);
   const [editingFile, setEditingFile] = useState<{ id: string; name: string; mimeType: string; content: string } | null>(null);
-  const [wakingStatus, setWakingStatus] = useState<string | null>(null);
+  const [wakingStatus, setWakingStatus] = useState<{
+    message: string;
+    pct: number;
+    elapsedSec: number;
+  } | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const [streamingDraft, setStreamingDraft] = useState<{
     prompt: string;
@@ -1036,36 +1040,82 @@ export function ChatView({
         });
 
         let res: Response | null = null;
-        const maxAttempts = 3;
-        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-          try {
-            res = await fetch('/api/brain/chat', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: bodyJson,
-              signal: controller.signal,
+        const maxAttempts = 7;
+        const wakeStartAt = Date.now();
+        let wakeTickTimer: number | null = null;
+        const startWakeTimer = () => {
+          if (wakeTickTimer !== null) return;
+          wakeTickTimer = window.setInterval(() => {
+            const elapsedMs = Date.now() - wakeStartAt;
+            const pct = Math.min(96, Math.round(6 + (elapsedMs / 52_000) * 90));
+            setWakingStatus((prev) =>
+              prev
+                ? { ...prev, pct, elapsedSec: Math.round(elapsedMs / 1000) }
+                : {
+                    message: 'Waking up Cloud Brain server (~50s cold start)...',
+                    pct,
+                    elapsedSec: Math.round(elapsedMs / 1000),
+                  }
+            );
+          }, 300);
+        };
+        const slowPromptTimer = window.setTimeout(() => {
+          if (!controller.signal.aborted) {
+            setWakingStatus({
+              message: 'Connecting to Cloud Brain server...',
+              pct: 8,
+              elapsedSec: 2,
             });
-            if (
-              attempt < maxAttempts &&
-              (res.status === 502 || res.status === 503 || res.status === 504)
-            ) {
-              setWakingStatus(`Backend is waking up (attempt ${attempt + 1}/${maxAttempts}) — retrying automatically...`);
-              await new Promise((resolve) => setTimeout(resolve, 4500));
-              if (controller.signal.aborted) break;
-              continue;
-            }
-            break;
-          } catch (fetchErr) {
-            if (controller.signal.aborted) throw fetchErr;
-            if (attempt < maxAttempts) {
-              setWakingStatus(`Reconnecting to backend (attempt ${attempt + 1}/${maxAttempts})...`);
-              await new Promise((resolve) => setTimeout(resolve, 4000));
-              continue;
-            }
-            throw fetchErr;
+            startWakeTimer();
           }
+        }, 2000);
+
+        try {
+          for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            try {
+              res = await fetch('/api/brain/chat', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: bodyJson,
+                signal: controller.signal,
+              });
+              if (
+                attempt < maxAttempts &&
+                (res.status === 502 || res.status === 503 || res.status === 504)
+              ) {
+                startWakeTimer();
+                const elapsedMs = Date.now() - wakeStartAt;
+                setWakingStatus({
+                  message: `Cloud Brain waking up (retry ${attempt + 1}/${maxAttempts})...`,
+                  pct: Math.min(96, Math.round(6 + (elapsedMs / 52_000) * 90)),
+                  elapsedSec: Math.round(elapsedMs / 1000),
+                });
+                await new Promise((resolve) => setTimeout(resolve, 7500));
+                if (controller.signal.aborted) break;
+                continue;
+              }
+              break;
+            } catch (fetchErr) {
+              if (controller.signal.aborted) throw fetchErr;
+              if (attempt < maxAttempts) {
+                startWakeTimer();
+                const elapsedMs = Date.now() - wakeStartAt;
+                setWakingStatus({
+                  message: `Reconnecting to Cloud Brain (${attempt + 1}/${maxAttempts})...`,
+                  pct: Math.min(96, Math.round(6 + (elapsedMs / 52_000) * 90)),
+                  elapsedSec: Math.round(elapsedMs / 1000),
+                });
+                await new Promise((resolve) => setTimeout(resolve, 7500));
+                continue;
+              }
+              throw fetchErr;
+            }
+          }
+        } finally {
+          window.clearTimeout(slowPromptTimer);
+          if (wakeTickTimer !== null) window.clearInterval(wakeTickTimer);
+          setWakingStatus(null);
         }
-        setWakingStatus(null);
         if (!res) throw new Error('Request cancelled.');
 
         type CloudBrainResp = {
@@ -2116,9 +2166,20 @@ export function ChatView({
         <div className="border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1623] px-4 md:px-6 py-3.5">
           <div className="max-w-3xl mx-auto space-y-2.5">
             {wakingStatus && (
-              <div className="flex items-center gap-2 px-3 py-2 text-xs text-blue-800 dark:text-blue-200 bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800 rounded-lg">
-                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                <span>{wakingStatus}</span>
+              <div className="px-3 py-2 text-xs text-blue-800 dark:text-blue-200 bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800 rounded-lg space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    <span className="truncate">
+                      {wakingStatus.message}
+                      {wakingStatus.elapsedSec > 0 ? ` · ${wakingStatus.elapsedSec}s` : ''}
+                    </span>
+                  </div>
+                  <span className="font-mono font-semibold tabular-nums shrink-0">{wakingStatus.pct}%</span>
+                </div>
+                <svg viewBox="0 0 100 3" preserveAspectRatio="none" aria-label={`Cold start ${wakingStatus.pct}%`} className="w-full h-1.5 rounded-full bg-blue-200/70 dark:bg-blue-900/60 overflow-hidden">
+                  <rect x="0" y="0" width={wakingStatus.pct} height="3" rx="1.5" className="fill-blue-600 dark:fill-blue-400 transition-all duration-300" />
+                </svg>
               </div>
             )}
             {notice && (

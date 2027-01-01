@@ -1038,7 +1038,19 @@ function pruneServerNgramTable(
   return out;
 }
 
-// Auto-hydrate published Cloud Brain from Hugging Face Hub or Firestore after Render cold starts / redeploys
+function compareModelVersions(a: string, b: string): number {
+  const segA = a.replace(/^v/i, '').split(/[^0-9]+/).filter(Boolean).map(Number);
+  const segB = b.replace(/^v/i, '').split(/[^0-9]+/).filter(Boolean).map(Number);
+  const len = Math.max(segA.length, segB.length);
+  for (let i = 0; i < len; i++) {
+    const na = segA[i] || 0;
+    const nb = segB[i] || 0;
+    if (na !== nb) return na - nb;
+  }
+  return a.localeCompare(b);
+}
+
+// Auto-hydrate latest published Cloud Brain from Hugging Face Hub or Firestore after Render cold starts / redeploys
 async function ensureServerBrain(): Promise<ServerBrainSnapshot | null> {
   if (serverBrain && Date.now() - serverBrain.updatedAt < BRAIN_REFRESH_TTL_MS) {
     return serverBrain;
@@ -1048,11 +1060,63 @@ async function ensureServerBrain(): Promise<ServerBrainSnapshot | null> {
   inflightBrainFetch = (async (): Promise<ServerBrainSnapshot | null> => {
     try {
       const { projectId, databaseId } = getFirebaseRestConfig();
-      const base = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents`;
-      const manifestRes = await fetch(`${base}/riaBrain/global`, { signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) });
-      if (!manifestRes.ok) return serverBrain;
-      const manifestDoc = (await manifestRes.json()) as { fields?: Record<string, FirestoreRestField> };
-      const fields = manifestDoc.fields;
+      const docRoot = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents`;
+      const base = docRoot;
+
+      let chosenFields: Record<string, FirestoreRestField> | undefined;
+      try {
+        const qRes = await fetch(`${docRoot}:runQuery`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            structuredQuery: {
+              from: [{ collectionId: 'riaBrain' }],
+              where: {
+                fieldFilter: {
+                  field: { fieldPath: 'isPublic' },
+                  op: 'EQUAL',
+                  value: { booleanValue: true },
+                },
+              },
+              limit: 25,
+            },
+          }),
+          signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+        });
+        if (qRes.ok) {
+          const rows = (await qRes.json()) as Array<{
+            document?: { name?: string; updateTime?: string; fields?: Record<string, FirestoreRestField> };
+          }>;
+          const candidates = rows
+            .map((r) => r.document)
+            .filter((d): d is NonNullable<typeof d> => Boolean(d?.fields && fsBool(d.fields, 'isPublic')));
+          if (candidates.length > 0) {
+            candidates.sort((a, b) => {
+              const verCmp = compareModelVersions(
+                fsStr(b.fields, 'version') || '0.0.0',
+                fsStr(a.fields, 'version') || '0.0.0'
+              );
+              if (verCmp !== 0) return verCmp;
+              const tA = Date.parse(a.updateTime || '') || 0;
+              const tB = Date.parse(b.updateTime || '') || 0;
+              if (tB !== tA) return tB - tA;
+              return (b.name || '').endsWith('/global') ? 1 : -1;
+            });
+            chosenFields = candidates[0]?.fields;
+          }
+        }
+      } catch {
+        // Fallback directly to riaBrain/global below
+      }
+
+      if (!chosenFields) {
+        const manifestRes = await fetch(`${base}/riaBrain/global`, { signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) });
+        if (!manifestRes.ok) return serverBrain;
+        const manifestDoc = (await manifestRes.json()) as { fields?: Record<string, FirestoreRestField> };
+        chosenFields = manifestDoc.fields;
+      }
+
+      const fields = chosenFields;
       if (!fields || !fsBool(fields, 'isPublic')) return serverBrain;
 
       const version = fsStr(fields, 'version') || '1.0.0';
@@ -1214,6 +1278,7 @@ app.post('/api/brain/sync', async (req: Request, res: Response) => {
   if (!admin) return;
   const body = req.body as {
     version?: string;
+    force?: boolean;
     vocab?: string[];
     ngrams?: Record<string, Array<[string, number]>>;
     trigrams?: Record<string, Array<[string, number]>>;
@@ -1222,6 +1287,15 @@ app.post('/api/brain/sync', async (req: Request, res: Response) => {
   };
   if (!body || typeof body.version !== 'string' || !Array.isArray(body.knowledge)) {
     res.status(400).json({ error: 'Invalid brain sync payload.' });
+    return;
+  }
+  if (!body.force && serverBrain && compareModelVersions(body.version, serverBrain.version) < 0) {
+    res.json({
+      ok: true,
+      keptLatest: true,
+      version: serverBrain.version,
+      knowledgeCount: serverBrain.knowledge.length,
+    });
     return;
   }
   const hydrated = hydrateServerBrainPayload(body.version, body);

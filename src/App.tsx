@@ -96,6 +96,18 @@ function toMillis(ts: unknown): number {
   return Date.now();
 }
 
+function compareModelVersions(a: string, b: string): number {
+  const segA = a.replace(/^v/i, '').split(/[^0-9]+/).filter(Boolean).map(Number);
+  const segB = b.replace(/^v/i, '').split(/[^0-9]+/).filter(Boolean).map(Number);
+  const len = Math.max(segA.length, segB.length);
+  for (let i = 0; i < len; i++) {
+    const na = segA[i] || 0;
+    const nb = segB[i] || 0;
+    if (na !== nb) return na - nb;
+  }
+  return a.localeCompare(b);
+}
+
 function WorkspaceApp() {
   const [darkMode, setDarkMode] = useState(false);
   const [authReady, setAuthReady] = useState(false);
@@ -185,6 +197,13 @@ function WorkspaceApp() {
   const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
   const [paystackConfigured, setPaystackConfigured] = useState(false);
   const [paystackPublicKey, setPaystackPublicKey] = useState('pk_live_744b0fe25fa9ba815187b596d19376cba7a9d3f0');
+  const [serverWake, setServerWake] = useState<{
+    status: 'idle' | 'waking' | 'ready' | 'error';
+    pct: number;
+    elapsedSec: number;
+    message: string;
+  }>({ status: 'idle', pct: 0, elapsedSec: 0, message: '' });
+  const [wakeAttemptTick, setWakeAttemptTick] = useState(0);
   const autoVerifiedRef = useRef<string | null>(null);
 
   const [profile, setProfile] = useState<UserProfileData | null>(null);
@@ -230,14 +249,6 @@ function WorkspaceApp() {
       navigator.serviceWorker.register('/sw.js').catch(() => {});
     }
 
-    fetch('/api/health')
-      .then((r) => r.json())
-      .then((d: { paystackConfigured?: boolean; paystackPublicKey?: string }) => {
-        setPaystackConfigured(Boolean(d.paystackConfigured));
-        if (d.paystackPublicKey) setPaystackPublicKey(d.paystackPublicKey);
-      })
-      .catch(() => {});
-
     testConnection();
 
     return () => {
@@ -245,6 +256,109 @@ function WorkspaceApp() {
       window.removeEventListener('offline', onOffline);
     };
   }, []);
+
+  // Smart cold-start monitor for /api/health (~50s Render free-tier wake-up with live percentage bar)
+  useEffect(() => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    let cancelled = false;
+    let settled = false;
+    const startedAt = Date.now();
+    const expectedColdStartMs = 52_000;
+    const maxWaitMs = 80_000;
+
+    const showTimer = window.setTimeout(() => {
+      if (!cancelled && !settled) {
+        setServerWake({
+          status: 'waking',
+          pct: 6,
+          elapsedSec: 1,
+          message: 'Waking up Cloud Brain server (~50s cold start)...',
+        });
+      }
+    }, 1200);
+
+    const progressTimer = window.setInterval(() => {
+      if (cancelled || settled) return;
+      const elapsedMs = Date.now() - startedAt;
+      if (elapsedMs < 1200) return;
+      const pct = Math.min(95, Math.round(5 + (elapsedMs / expectedColdStartMs) * 90));
+      setServerWake((prev) =>
+        prev.status === 'ready' || prev.status === 'error'
+          ? prev
+          : {
+              status: 'waking',
+              pct,
+              elapsedSec: Math.round(elapsedMs / 1000),
+              message:
+                elapsedMs > 55_000
+                  ? 'Still finishing backend boot — almost ready...'
+                  : 'Waking up Cloud Brain server (~50s cold start)...',
+            }
+      );
+    }, 350);
+
+    const probeLoop = async () => {
+      while (!cancelled && !settled) {
+        const elapsedMs = Date.now() - startedAt;
+        if (elapsedMs > maxWaitMs) {
+          setServerWake({
+            status: 'error',
+            pct: 95,
+            elapsedSec: Math.round(elapsedMs / 1000),
+            message: 'Cloud Brain took longer than expected to wake up.',
+          });
+          return;
+        }
+        try {
+          const ctrl = new AbortController();
+          const tOut = window.setTimeout(() => ctrl.abort(), 8000);
+          const res = await fetch('/api/health', { signal: ctrl.signal, cache: 'no-store' });
+          window.clearTimeout(tOut);
+          if (res.ok) {
+            const d = (await res.json()) as {
+              ok?: boolean;
+              paystackConfigured?: boolean;
+              paystackPublicKey?: string;
+            };
+            if (!cancelled) {
+              settled = true;
+              setPaystackConfigured(Boolean(d.paystackConfigured));
+              if (d.paystackPublicKey) setPaystackPublicKey(d.paystackPublicKey);
+              setServerWake((prev) => {
+                if (prev.status === 'waking' || prev.status === 'error') {
+                  window.setTimeout(() => {
+                    if (!cancelled) {
+                      setServerWake({ status: 'idle', pct: 0, elapsedSec: 0, message: '' });
+                    }
+                  }, 1800);
+                  return {
+                    status: 'ready',
+                    pct: 100,
+                    elapsedSec: Math.round((Date.now() - startedAt) / 1000),
+                    message: 'Cloud Brain connected.',
+                  };
+                }
+                return { status: 'idle', pct: 0, elapsedSec: 0, message: '' };
+              });
+            }
+            return;
+          }
+        } catch {
+          // Server still starting or returning 502/503/504 during cold start
+        }
+        if (cancelled || settled) return;
+        await new Promise((resolve) => window.setTimeout(resolve, 4000));
+      }
+    };
+
+    void probeLoop();
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(showTimer);
+      window.clearInterval(progressTimer);
+    };
+  }, [wakeAttemptTick]);
 
   // Lightweight boot: hydrate only tiny offline model metadata (NO brain weights or guest chat history loaded)
   useEffect(() => {
@@ -339,6 +453,7 @@ function WorkspaceApp() {
           notes: String(md.notes || ''),
           storageBackend: rawBackend as RiaBrainManifest['storageBackend'],
           weightsUrl: rawWeightsUrl,
+          offlineDownloadable: md.offlineDownloadable === true,
           updatedAt: toMillis(md.updatedAt),
         };
         if (d.id === 'global') {
@@ -349,12 +464,24 @@ function WorkspaceApp() {
           byVersion.set(parsed.version, parsed);
         }
       }
-      const sortedList = Array.from(byVersion.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+      const sortedList = Array.from(byVersion.values()).sort((a, b) => {
+        const verCmp = compareModelVersions(b.version, a.version);
+        if (verCmp !== 0) return verCmp;
+        return b.updatedAt - a.updatedAt;
+      });
       setAvailableModels(sortedList);
-      if (globalManifest) {
-        setBrainManifest(globalManifest);
+      // Cloud Brain ALWAYS tracks the strictly latest deployed version
+      if (sortedList.length > 0 && globalManifest) {
+        const latestCmp = compareModelVersions(sortedList[0].version, globalManifest.version);
+        setBrainManifest(
+          latestCmp > 0 || (latestCmp === 0 && sortedList[0].updatedAt >= globalManifest.updatedAt)
+            ? sortedList[0]
+            : globalManifest
+        );
       } else if (sortedList.length > 0) {
         setBrainManifest(sortedList[0]);
+      } else if (globalManifest) {
+        setBrainManifest(globalManifest);
       }
     } catch (err) {
       console.warn('Cloud brain manifest hydration notice:', err);
@@ -1522,6 +1649,7 @@ function WorkspaceApp() {
     notes: string;
     storageBackend?: RiaBrainManifest['storageBackend'];
     weightsUrl?: string;
+    offlineDownloadable?: boolean;
     onProgress: (epoch: number, loss: number) => void;
   }): Promise<RiaBrainWeights> => {
     if (!user || !isAdmin) throw new Error('Only the verified Admin can train and deploy ria-core.');
@@ -1557,6 +1685,7 @@ function WorkspaceApp() {
     const safeNotes = opts.notes.slice(0, 1000);
     const cleanWeightsUrl = opts.weightsUrl?.trim().slice(0, 500);
     const backend = opts.storageBackend || 'firestore-shards';
+    const allowOffline = Boolean(opts.offlineDownloadable);
     const manifestDoc: Record<string, unknown> = {
       version: deployed.version.slice(0, 32),
       architecture: deployed.architecture.slice(0, 80),
@@ -1572,6 +1701,7 @@ function WorkspaceApp() {
       isPublic: true,
       notes: safeNotes,
       storageBackend: backend,
+      offlineDownloadable: allowOffline,
       updatedAt: serverTimestamp(),
     };
     if (cleanWeightsUrl) {
@@ -1599,6 +1729,7 @@ function WorkspaceApp() {
       notes: safeNotes,
       storageBackend: backend,
       weightsUrl: cleanWeightsUrl || undefined,
+      offlineDownloadable: allowOffline,
       updatedAt: Date.now(),
     };
 
@@ -1607,7 +1738,12 @@ function WorkspaceApp() {
     loadedPicturesRef.current.set(deployed.version, pictureSamples);
     setBrain(deployed);
     setBrainManifest(localManifest);
-    setAvailableModels((prev) => [localManifest, ...prev.filter((m) => m.version !== localManifest.version)]);
+    setAvailableModels((prev) =>
+      [localManifest, ...prev.filter((m) => m.version !== localManifest.version)].sort((a, b) => {
+        const verCmp = compareModelVersions(b.version, a.version);
+        return verCmp !== 0 ? verCmp : b.updatedAt - a.updatedAt;
+      })
+    );
     setDownloadedModels((prev) => [meta, ...prev.filter((m) => m.version !== meta.version)]);
 
     if (isCurrentUserAdmin()) {
@@ -1616,6 +1752,7 @@ function WorkspaceApp() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           version: deployed.version,
+          force: true,
           vocab: deployed.vocab,
           ngrams: deployed.ngrams,
           trigrams: deployed.trigrams,
@@ -1627,6 +1764,52 @@ function WorkspaceApp() {
     }
 
     return deployed;
+  };
+
+  const handleToggleOfflineModel = async (target: RiaBrainManifest, allowOffline: boolean) => {
+    if (!user || !isAdmin) {
+      throw new Error('Only the verified Admin can control offline downloadable models.');
+    }
+    const safeVer = target.version.trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+    const verRef = doc(db, 'riaBrain', `v_${safeVer}`);
+    let lossStr = JSON.stringify(target.lossHistory || []);
+    if (lossStr.length > 3950) lossStr = '[]';
+    const fullDoc: Record<string, unknown> = {
+      version: target.version.slice(0, 32),
+      architecture: (target.architecture || 'ria-core').slice(0, 80),
+      epochs: Math.max(1, target.epochs || 1),
+      finalLoss: target.finalLoss || 0,
+      lossHistory: lossStr.length >= 2 ? lossStr : '[]',
+      vocabSize: target.vocabSize || 0,
+      parameterCount: target.parameterCount || 0,
+      ngramCount: target.ngramCount || 0,
+      qaCount: target.qaCount || 0,
+      shardCount: Math.max(1, target.shardCount || 1),
+      trainedBy: user.uid,
+      isPublic: true,
+      notes: (target.notes || '').slice(0, 1000),
+      offlineDownloadable: allowOffline,
+      updatedAt: serverTimestamp(),
+    };
+    if (target.storageBackend) fullDoc.storageBackend = target.storageBackend;
+    if (target.weightsUrl) fullDoc.weightsUrl = target.weightsUrl.slice(0, 500);
+
+    try {
+      await setDoc(verRef, fullDoc);
+      if (brainManifest && brainManifest.version === target.version) {
+        await updateDoc(doc(db, 'riaBrain', 'global'), {
+          offlineDownloadable: allowOffline,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+        setBrainManifest((prev) => (prev ? { ...prev, offlineDownloadable: allowOffline } : prev));
+      }
+      setAvailableModels((prev) =>
+        prev.map((m) => (m.version === target.version ? { ...m, offlineDownloadable: allowOffline } : m))
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `riaBrain/v_${safeVer}`);
+      throw err;
+    }
   };
 
   const handleSaveStorageSettings = async (
@@ -1677,6 +1860,9 @@ function WorkspaceApp() {
 
   const handleDownloadModel = async (target: RiaBrainManifest) => {
     if (!user) throw new Error('Sign in to download cloud model weights.');
+    if (!target.offlineDownloadable && !isAdmin) {
+      throw new Error(`ria-core v${target.version} is Cloud Brain only. Admin has not enabled offline download for this version.`);
+    }
     const safeVer = target.version.trim().replace(/[^a-zA-Z0-9_-]/g, '_');
     const fetchedShards: Array<{ shardIndex: number; payload: string }> = [];
 
@@ -1730,8 +1916,8 @@ function WorkspaceApp() {
     setDownloadedModels((prev) => [meta, ...prev.filter((m) => m.version !== meta.version)]);
     setBrain(assembled);
 
-    // Opportunistically warm server Cloud Brain snapshot (Admin only)
-    if (isCurrentUserAdmin()) {
+    // Only sync to server if this IS the latest model version so downloading an older offline model never downgrades Cloud Brain
+    if (isCurrentUserAdmin() && (!brainManifest || compareModelVersions(assembled.version, brainManifest.version) >= 0)) {
       authFetch('/api/brain/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2085,9 +2271,64 @@ function WorkspaceApp() {
     </div>
   ) : null;
 
+  const coldStartBanner =
+    serverWake.status !== 'idle' ? (
+      <div className="px-4 md:px-6 py-2.5 border-b border-blue-200 dark:border-blue-900/60 bg-blue-50 dark:bg-blue-950/40 text-xs text-blue-900 dark:text-blue-200">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+          <span className="font-medium">
+            {serverWake.message}
+            {serverWake.elapsedSec > 0 ? ` · ${serverWake.elapsedSec}s` : ''}
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="font-mono font-semibold tabular-nums">{serverWake.pct}%</span>
+            {serverWake.status === 'error' && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setWakeAttemptTick((t) => t + 1)}
+                  className="px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-700 text-white font-medium"
+                >
+                  Retry
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('local');
+                    setServerWake({ status: 'idle', pct: 0, elapsedSec: 0, message: '' });
+                  }}
+                  className="px-2 py-0.5 rounded border border-blue-300 dark:border-blue-700 hover:bg-blue-100 dark:hover:bg-blue-900/40 font-medium"
+                >
+                  Use Offline
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              aria-label="Hide wake-up progress"
+              onClick={() => setServerWake({ status: 'idle', pct: 0, elapsedSec: 0, message: '' })}
+              className="p-0.5 rounded hover:bg-blue-100 dark:hover:bg-blue-900/50"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+        <svg viewBox="0 0 100 3" preserveAspectRatio="none" aria-label={`Server cold start ${serverWake.pct}%`} className="w-full h-1.5 rounded-full bg-blue-200/70 dark:bg-blue-900/60 overflow-hidden">
+          <rect
+            x="0"
+            y="0"
+            width={serverWake.pct}
+            height="3"
+            rx="1.5"
+            className={serverWake.status === 'ready' ? 'fill-emerald-500 transition-all duration-300' : 'fill-blue-600 dark:fill-blue-400 transition-all duration-300'}
+          />
+        </svg>
+      </div>
+    ) : null;
+
   if (!user && !offlineGuest) {
     return (
       <>
+        {coldStartBanner}
         <SignedOutScreen
           onOpenAuth={(choice) => handleOpenSignIn(choice)}
           onContinueOffline={() => {
@@ -2248,6 +2489,7 @@ function WorkspaceApp() {
         </header>
 
         <main className="flex-1 overflow-y-auto">
+          {coldStartBanner}
           {user && !user.emailVerified && (
             <div className="px-4 md:px-6 py-2.5 border-b border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-300">
               <span>
@@ -2316,6 +2558,8 @@ function WorkspaceApp() {
               isSignedIn={Boolean(user)}
               brain={brain}
               manifest={brainManifest}
+              availableModels={availableModels}
+              onToggleOfflineModel={handleToggleOfflineModel}
               trainingSamples={trainingSamples}
               pictureSamples={pictureSamples}
               learningQueue={learningQueue}
@@ -2399,10 +2643,14 @@ function WorkspaceApp() {
             <SourceOfflineView
               releases={releases}
               isSignedIn={Boolean(user)}
+              isAdmin={isAdmin}
+              latestCloudVersion={brainManifest?.version ?? null}
               availableModels={availableModels}
               downloadedModels={downloadedModels}
               cloudPictureCount={pictureSamples.length}
               activeLocalVersion={selectedModelKey.startsWith('local:') ? selectedModelKey.slice(6) : null}
+              activeBrain={brain}
+              onLoadLocalModel={handleLoadLocalModel}
               onDownloadModel={handleDownloadModel}
               onDeleteDownloadedModel={handleDeleteDownloadedModel}
               onSelectModelForChat={handleSelectModelForChat}
