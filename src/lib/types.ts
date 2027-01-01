@@ -165,7 +165,7 @@ export interface RiaBrainManifest {
   isPublic: boolean;
   notes: string;
   weightsUrl?: string;
-  storageBackend?: 'firestore-shards' | 'firebase-storage' | 'cloudflare-r2' | 'supabase' | 'github-release' | 'custom-url';
+  storageBackend?: 'firestore-shards' | 'firebase-storage' | 'cloudflare-r2' | 'supabase' | 'github-release' | 'huggingface' | 'custom-url';
   updatedAt: number;
 }
 
@@ -214,5 +214,15 @@ export interface RiaPictureSample {
   isPublic: boolean;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface PendingInsightItem {
+  id: string;
+  prompt: string;
+  response: string;
+  label: string;
+  sharedTopics: string[];
+  score: number;
+  createdAt: number;
 }
 

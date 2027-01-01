@@ -73,6 +73,7 @@ import type {
   LearningQueueItem,
   MemoryEntry,
   MessageItem,
+  PendingInsightItem,
   PlanId,
   RiaBrainManifest,
   RiaPictureSample,
@@ -97,6 +98,38 @@ function WorkspaceApp() {
   const [darkMode, setDarkMode] = useState(false);
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
+  const [consolidationStatus, setConsolidationStatus] = useState<{
+    cycles: number;
+    lastRunAt: number | null;
+    lastDurationMs: number;
+    totalApproved: number;
+    pendingInsightCount: number;
+    recentInsights: string[];
+    pendingInsights: PendingInsightItem[];
+  } | null>(null);
+
+  const authFetch = async (url: string, init: RequestInit = {}): Promise<Response> => {
+    const headers = new Headers(init.headers);
+    const activeUser = auth.currentUser;
+    if (activeUser) {
+      try {
+        const token = await activeUser.getIdToken();
+        if (token) headers.set('Authorization', `Bearer ${token}`);
+      } catch {
+        // Proceed without token if refresh fails
+      }
+    }
+    return fetch(url, { ...init, headers });
+  };
+
+  const isCurrentUserAdmin = (): boolean => {
+    const activeUser = auth.currentUser;
+    return Boolean(
+      activeUser &&
+      activeUser.emailVerified &&
+      (activeUser.email || '').toLowerCase() === ADMIN_EMAIL.toLowerCase()
+    );
+  };
   const [offlineGuest, setOfflineGuest] = useState(false);
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [authModalMode, setAuthModalMode] = useState<'signin' | 'signup'>('signin');
@@ -298,11 +331,13 @@ function WorkspaceApp() {
         })
         .sort((a, b) => b.updatedAt - a.updatedAt);
       setPictureSamples(pics);
-      fetch('/api/brain/pictures-sync', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pictures: pics }),
-      }).catch(() => {});
+      if (isCurrentUserAdmin()) {
+        authFetch('/api/brain/pictures-sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pictures: pics }),
+        }).catch(() => {});
+      }
     } catch (err) {
       console.warn('Picture training hydration notice:', err);
     }
@@ -450,7 +485,7 @@ function WorkspaceApp() {
         // Register active hashed keys with server registry & ensure Firestore /apiKeyLookup stays synced for Netlify/serverless
         loadedKeys.forEach((k) => {
           if (k.status === 'active') {
-            fetch('/api/keys/register', {
+            authFetch('/api/keys/register', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
@@ -821,6 +856,20 @@ function WorkspaceApp() {
     }
   };
 
+  const handleBulkDeleteMemories = async (ids: string[]) => {
+    if (ids.length === 0) return;
+    const idSet = new Set(ids);
+    if (user) {
+      await Promise.all(ids.map((id) => idbStore.deleteMemory(id).catch(() => {})));
+    }
+    setMemories((prev) => prev.filter((m) => !idSet.has(m.id)));
+    if (user) {
+      await Promise.all(
+        ids.map((id) => deleteDoc(doc(db, 'memories', id)).catch(() => {}))
+      );
+    }
+  };
+
   const handleSaveGeneratedFile = async (file: GeneratedFile) => {
     if (user) {
       await idbStore.saveFile(file);
@@ -942,7 +991,7 @@ function WorkspaceApp() {
           updatedAt: serverTimestamp(),
         }),
       ]);
-      await fetch('/api/keys/register', {
+      await authFetch('/api/keys/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -993,7 +1042,7 @@ function WorkspaceApp() {
           })
         ),
       ]);
-      await fetch('/api/keys/register', {
+      await authFetch('/api/keys/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1038,7 +1087,7 @@ function WorkspaceApp() {
           })
         ),
       ]);
-      await fetch(`/api/keys/${key.keyHash}`, { method: 'DELETE' }).catch(() => {});
+      await authFetch(`/api/keys/${key.keyHash}`, { method: 'DELETE' }).catch(() => {});
       setApiKeys((prev) => prev.map((k) => (k.id === key.id ? { ...k, status: 'revoked' } : k)));
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `apiKeys/${key.id}`);
@@ -1249,7 +1298,8 @@ function WorkspaceApp() {
   };
 
   const syncPicturesToServer = (pics: RiaPictureSample[]) => {
-    fetch('/api/brain/pictures-sync', {
+    if (!isCurrentUserAdmin()) return;
+    authFetch('/api/brain/pictures-sync', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ pictures: pics }),
@@ -1432,18 +1482,20 @@ function WorkspaceApp() {
     setAvailableModels((prev) => [localManifest, ...prev.filter((m) => m.version !== localManifest.version)]);
     setDownloadedModels((prev) => [meta, ...prev.filter((m) => m.version !== meta.version)]);
 
-    fetch('/api/brain/sync', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        version: deployed.version,
-        vocab: deployed.vocab,
-        ngrams: deployed.ngrams,
-        trigrams: deployed.trigrams,
-        knowledge: deployed.knowledge,
-      }),
-    }).catch(() => {});
-    syncPicturesToServer(pictureSamples);
+    if (isCurrentUserAdmin()) {
+      authFetch('/api/brain/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          version: deployed.version,
+          vocab: deployed.vocab,
+          ngrams: deployed.ngrams,
+          trigrams: deployed.trigrams,
+          knowledge: deployed.knowledge,
+        }),
+      }).catch(() => {});
+      syncPicturesToServer(pictureSamples);
+    }
 
     return deployed;
   };
@@ -1503,19 +1555,96 @@ function WorkspaceApp() {
     setDownloadedModels((prev) => [meta, ...prev.filter((m) => m.version !== meta.version)]);
     setBrain(assembled);
 
-    // Opportunistically warm server Cloud Brain snapshot
-    fetch('/api/brain/sync', {
+    // Opportunistically warm server Cloud Brain snapshot (Admin only)
+    if (isCurrentUserAdmin()) {
+      authFetch('/api/brain/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          version: assembled.version,
+          vocab: assembled.vocab,
+          ngrams: assembled.ngrams,
+          trigrams: assembled.trigrams,
+          knowledge: assembled.knowledge,
+        }),
+      }).catch(() => {});
+      syncPicturesToServer(picsToBundle);
+    }
+  };
+
+  const applyConsolidationPayload = (c: {
+    cycles?: number;
+    lastRunAt?: number | null;
+    lastDurationMs?: number;
+    totalApproved?: number;
+    pendingInsightCount?: number;
+    recentInsights?: string[];
+    pendingInsights?: PendingInsightItem[];
+  } | undefined) => {
+    if (!c) return;
+    setConsolidationStatus({
+      cycles: Number(c.cycles || 0),
+      lastRunAt: typeof c.lastRunAt === 'number' ? c.lastRunAt : null,
+      lastDurationMs: Number(c.lastDurationMs || 0),
+      totalApproved: Number(c.totalApproved || 0),
+      pendingInsightCount: Number(c.pendingInsightCount ?? c.pendingInsights?.length ?? 0),
+      recentInsights: Array.isArray(c.recentInsights) ? c.recentInsights : [],
+      pendingInsights: Array.isArray(c.pendingInsights) ? c.pendingInsights : [],
+    });
+  };
+
+  const handleRefreshBrainStatus = async () => {
+    const res = await authFetch('/api/brain/status');
+    if (!res.ok) return;
+    const data = (await res.json()) as {
+      consolidation?: Parameters<typeof applyConsolidationPayload>[0];
+    };
+    applyConsolidationPayload(data.consolidation);
+  };
+
+  const handleRunConsolidation = async (): Promise<{ message: string; ok: boolean }> => {
+    const res = await authFetch('/api/brain/consolidate', { method: 'POST' });
+    const data = (await res.json().catch(() => ({}))) as {
+      error?: string;
+      result?: { newBridgesAdded?: number; elapsedMs?: number };
+      consolidation?: Parameters<typeof applyConsolidationPayload>[0];
+    };
+    if (data.consolidation) applyConsolidationPayload(data.consolidation);
+    if (!res.ok) {
+      return { ok: false, message: data.error || 'Could not run consolidation.' };
+    }
+    const added = data.result?.newBridgesAdded ?? 0;
+    return {
+      ok: true,
+      message: added > 0
+        ? `Proposed ${added} new insight${added === 1 ? '' : 's'} in ${data.result?.elapsedMs ?? 0}ms.`
+        : `Completed in ${data.result?.elapsedMs ?? 0}ms — no new unreviewed bridges found.`,
+    };
+  };
+
+  const handleDecideInsight = async (insight: PendingInsightItem, decision: 'approve' | 'reject') => {
+    const res = await authFetch('/api/brain/consolidate/decision', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        version: assembled.version,
-        vocab: assembled.vocab,
-        ngrams: assembled.ngrams,
-        trigrams: assembled.trigrams,
-        knowledge: assembled.knowledge,
-      }),
-    }).catch(() => {});
-    syncPicturesToServer(picsToBundle);
+      body: JSON.stringify({ id: insight.id, decision }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      error?: string;
+      consolidation?: Parameters<typeof applyConsolidationPayload>[0];
+    };
+    if (!res.ok) throw new Error(data.error || 'Failed to record decision.');
+    if (data.consolidation) applyConsolidationPayload(data.consolidation);
+
+    // Persist approved insights into Firestore training corpus so they survive redeploys
+    if (decision === 'approve' && user && isAdmin) {
+      await handleAddTrainingSample({
+        kind: 'qa',
+        intent: 'self_reflection',
+        prompt: insight.prompt,
+        response: insight.response,
+        source: 'admin',
+      });
+    }
   };
 
   const handleDeleteDownloadedModel = async (version: string) => {
@@ -1924,6 +2053,10 @@ function WorkspaceApp() {
               onLoadStarterCorpus={handleLoadStarterCorpus}
               onTrainAndDeploy={handleTrainAndDeploy}
               onReviewQueueItem={handleReviewQueueItem}
+              consolidationStatus={consolidationStatus}
+              onRefreshBrainStatus={handleRefreshBrainStatus}
+              onRunConsolidation={handleRunConsolidation}
+              onDecideInsight={handleDecideInsight}
             />
           )}
 
@@ -1933,6 +2066,7 @@ function WorkspaceApp() {
               files={files}
               onAddMemory={handleAddMemory}
               onDeleteMemory={handleDeleteMemory}
+              onBulkDeleteMemories={handleBulkDeleteMemories}
               onDeleteFile={handleDeleteFile}
             />
           )}

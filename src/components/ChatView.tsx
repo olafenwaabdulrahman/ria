@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Copy,
   Download,
+  Eye,
   FileText,
   Globe,
   Image as ImageIcon,
@@ -17,6 +18,7 @@ import {
   MicOff,
   Paperclip,
   Plus,
+  Search,
   Send,
   Settings2,
   Square,
@@ -99,6 +101,44 @@ function joinTranscript(base: string, addition: string): string {
   return `${b} ${a}`;
 }
 
+const DICTATION_LANGUAGES: Array<{ value: string; label: string }> = [
+  { value: 'auto', label: 'Auto' },
+  { value: 'en-US', label: 'EN-US' },
+  { value: 'en-GB', label: 'EN-GB' },
+  { value: 'en-NG', label: 'EN-NG' },
+  { value: 'fr-FR', label: 'FR' },
+  { value: 'es-ES', label: 'ES' },
+  { value: 'ar-SA', label: 'AR' },
+  { value: 'yo-NG', label: 'YO' },
+  { value: 'ha-NG', label: 'HA' },
+  { value: 'ig-NG', label: 'IG' },
+  { value: 'pt-BR', label: 'PT-BR' },
+  { value: 'hi-IN', label: 'HI' },
+  { value: 'zh-CN', label: 'ZH' },
+];
+
+function buildSandboxedPreviewDoc(langOrExt: string, rawCode: string): string | null {
+  const key = langOrExt.toLowerCase().replace(/^\./, '');
+  if (key === 'html' || key === 'htm') {
+    return rawCode;
+  }
+  if (key === 'svg') {
+    return `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;height:100%;display:flex;align-items:center;justify-content:center;background:#f8fafc;padding:12px;box-sizing:border-box}svg{max-width:100%;max-height:100%;height:auto}</style></head><body>${rawCode}</body></html>`;
+  }
+  if (key === 'css') {
+    return `<!doctype html><html><head><meta charset="utf-8"><style>body{font-family:system-ui,-apple-system,sans-serif;margin:0;padding:20px;background:#f8fafc;color:#0f172a}.preview-shell{max-width:460px;margin:0 auto}.card{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:18px;box-shadow:0 1px 3px rgba(0,0,0,.06)}button,.btn{padding:8px 14px;border-radius:8px;border:1px solid #cbd5e1;background:#2563eb;color:#fff;font-size:13px}</style><style>${rawCode}</style></head><body><div class="preview-shell"><div class="card"><h3>Live CSS preview</h3><p>Sample paragraph showing typography, spacing, and surface colors.</p><button class="btn" type="button">Primary action</button></div></div></body></html>`;
+  }
+  return null;
+}
+
+function getPreviewKindFromFilename(name: string, mimeType?: string): string | null {
+  const lower = name.toLowerCase();
+  if (lower.endsWith('.html') || lower.endsWith('.htm') || mimeType === 'text/html') return 'html';
+  if (lower.endsWith('.svg') || mimeType === 'image/svg+xml') return 'svg';
+  if (lower.endsWith('.css') || mimeType === 'text/css') return 'css';
+  return null;
+}
+
 interface ChatViewProps {
   conversations: ConversationMeta[];
   activeConversationId: string | null;
@@ -145,6 +185,8 @@ function CodeBlock({
   code: string;
 }) {
   const [copied, setCopied] = useState(false);
+  const [showPreview, setShowPreview] = useState(false);
+  const previewDoc = buildSandboxedPreviewDoc(language, code);
 
   const handleCopy = async () => {
     try {
@@ -160,18 +202,45 @@ function CodeBlock({
     <div className="my-3 rounded-lg overflow-hidden border border-slate-700 bg-slate-950 w-full max-w-full">
       <div className="px-3 py-1.5 flex items-center justify-between gap-2 bg-slate-900 border-b border-slate-800 text-[11px] text-slate-400">
         <span className="font-mono uppercase tracking-wider">{language || 'code'}</span>
-        <button
-          type="button"
-          onClick={handleCopy}
-          className="inline-flex items-center gap-1 px-2 py-0.5 rounded hover:bg-slate-800 text-slate-300 hover:text-white transition-colors whitespace-nowrap"
-        >
-          {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-          {copied ? 'Copied' : 'Copy'}
-        </button>
+        <div className="flex items-center gap-1.5">
+          {previewDoc && (
+            <button
+              type="button"
+              onClick={() => setShowPreview((v) => !v)}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded transition-colors whitespace-nowrap ${
+                showPreview
+                  ? 'bg-blue-600 text-white'
+                  : 'hover:bg-slate-800 text-slate-300 hover:text-white'
+              }`}
+            >
+              <Eye className="w-3 h-3" />
+              {showPreview ? 'Code' : 'Preview'}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleCopy}
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded hover:bg-slate-800 text-slate-300 hover:text-white transition-colors whitespace-nowrap"
+          >
+            {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+            {copied ? 'Copied' : 'Copy'}
+          </button>
+        </div>
       </div>
-      <pre className="!m-0 !p-3 overflow-x-auto text-xs font-mono text-slate-100 leading-relaxed">
-        <code>{code}</code>
-      </pre>
+      {showPreview && previewDoc ? (
+        <div className="bg-white">
+          <iframe
+            title={`Sandboxed ${language} preview`}
+            sandbox=""
+            srcDoc={previewDoc}
+            className="w-full h-72 border-0 bg-white"
+          />
+        </div>
+      ) : (
+        <pre className="!m-0 !p-3 overflow-x-auto text-xs font-mono text-slate-100 leading-relaxed">
+          <code>{code}</code>
+        </pre>
+      )}
     </div>
   );
 }
@@ -318,6 +387,77 @@ export function ChatView({
   const [feedbackMsgId, setFeedbackMsgId] = useState<string | null>(null);
   const [feedbackCorrection, setFeedbackCorrection] = useState('');
   const [submittingFeedback, setSubmittingFeedback] = useState(false);
+  const [chatSearch, setChatSearch] = useState('');
+  const [previewFileId, setPreviewFileId] = useState<string | null>(null);
+  const [streamingDraft, setStreamingDraft] = useState<{
+    prompt: string;
+    text: string;
+    model: string;
+  } | null>(null);
+  const [dictationLang, setDictationLang] = useState<string>(() => {
+    try {
+      return localStorage.getItem('ria_dictation_lang') || 'auto';
+    } catch {
+      return 'auto';
+    }
+  });
+  const [voiceAutoSend, setVoiceAutoSend] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('ria_voice_autosend') === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('ria_dictation_lang', dictationLang);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [dictationLang]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('ria_voice_autosend', String(voiceAutoSend));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [voiceAutoSend]);
+
+  const filteredConversations = chatSearch.trim()
+    ? conversations.filter((c) =>
+        c.title.toLowerCase().includes(chatSearch.trim().toLowerCase())
+      )
+    : conversations;
+
+  const exportActiveConversation = (format: 'md' | 'json') => {
+    if (messages.length === 0) return;
+    const activeMeta = conversations.find((c) => c.id === activeConversationId);
+    const title = activeMeta?.title || 'ria-conversation';
+    const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'ria_chat';
+    if (format === 'json') {
+      const payload = JSON.stringify(
+        { title, exportedAt: new Date().toISOString(), messages },
+        null,
+        2
+      );
+      triggerDownload(new Blob([payload], { type: 'application/json' }), `${slug}.json`);
+      return;
+    }
+    const lines = [
+      `# ${title}`,
+      `_Exported ${new Date().toLocaleString()}_`,
+      '',
+      ...messages.flatMap((m) => [
+        `## ${m.role === 'user' ? 'You' : `ria (${m.model})`}`,
+        '',
+        m.content,
+        '',
+      ]),
+    ];
+    triggerDownload(new Blob([lines.join('\n')], { type: 'text/markdown' }), `${slug}.md`);
+  };
 
   const isExternalAssist = mode === 'cloud' && selectedModelKey.startsWith('ext:');
   const externalModelName = isExternalAssist ? selectedModelKey.slice(4) : 'gemini-helium';
@@ -341,6 +481,10 @@ export function ChatView({
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const dictationBaseRef = useRef('');
   const dictationFinalRef = useRef('');
+  const latestTranscriptRef = useRef('');
+  const voiceAutoSendRef = useRef(voiceAutoSend);
+  const submitOverrideRef = useRef<((overrideText?: string) => void) | null>(null);
+  voiceAutoSendRef.current = voiceAutoSend;
   const audioChunksRef = useRef<Blob[]>([]);
   const audioElRef = useRef<HTMLAudioElement | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
@@ -376,7 +520,7 @@ export function ChatView({
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, isSending]);
+  }, [messages.length, isSending, streamingDraft?.text]);
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
@@ -446,9 +590,10 @@ export function ChatView({
         const recognition = new SpeechRecognition();
         recognition.continuous = true;
         recognition.interimResults = true;
-        recognition.lang = navigator.language || 'en-US';
+        recognition.lang = dictationLang === 'auto' ? (navigator.language || 'en-US') : dictationLang;
         dictationBaseRef.current = input;
         dictationFinalRef.current = '';
+        latestTranscriptRef.current = input;
 
         recognition.onresult = (event: SpeechRecognitionEventLike) => {
           let finalChunk = '';
@@ -466,7 +611,9 @@ export function ChatView({
             dictationFinalRef.current = joinTranscript(dictationFinalRef.current, finalChunk);
           }
           const combined = joinTranscript(dictationFinalRef.current, interimChunk);
-          setInput(joinTranscript(dictationBaseRef.current, combined));
+          const merged = joinTranscript(dictationBaseRef.current, combined);
+          latestTranscriptRef.current = merged;
+          setInput(merged);
         };
 
         recognition.onerror = (event: SpeechRecognitionErrorEventLike) => {
@@ -486,10 +633,16 @@ export function ChatView({
 
         recognition.onend = () => {
           if (recognitionRef.current === recognition) {
+            const spoken = latestTranscriptRef.current.trim();
+            const capturedNewSpeech = Boolean(dictationFinalRef.current.trim() || (spoken && spoken !== dictationBaseRef.current.trim()));
             recognitionRef.current = null;
             dictationBaseRef.current = '';
             dictationFinalRef.current = '';
+            latestTranscriptRef.current = '';
             setIsRecording(false);
+            if (voiceAutoSendRef.current && capturedNewSpeech && spoken) {
+              setTimeout(() => submitOverrideRef.current?.(spoken), 60);
+            }
           }
         };
 
@@ -791,9 +944,9 @@ export function ChatView({
     }
   };
 
-  const handleSubmit = async (e?: React.FormEvent) => {
+  const handleSubmit = async (e?: React.FormEvent, overrideText?: string) => {
     e?.preventDefault();
-    const trimmed = input.trim();
+    const trimmed = (overrideText ?? input).trim();
     if ((!trimmed && attachments.length === 0) || isSending) return;
 
     if (recognitionRef.current) {
@@ -843,8 +996,9 @@ export function ChatView({
     };
 
     try {
-      // 1. Lightweight Cloud Brain (0 bytes downloaded to browser, full multi-turn context)
+      // 1. Lightweight Cloud Brain (SSE token-by-token streaming with JSON fallback)
       if (runCloudBrain) {
+        setStreamingDraft({ prompt: userMsg.content, text: '', model: activeModelName });
         const res = await fetch('/api/brain/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -853,6 +1007,7 @@ export function ChatView({
             history: historyPayload,
             memories: memoryPayload,
             thinkingLevel,
+            stream: true,
             attachments: currentAttachments.map((a) => ({
               name: a.name,
               mimeType: a.mimeType,
@@ -863,7 +1018,8 @@ export function ChatView({
             })),
           }),
         });
-        const data = (await res.json()) as {
+
+        type CloudBrainResp = {
           text?: string;
           model?: string;
           thinkingSummary?: string;
@@ -876,7 +1032,51 @@ export function ChatView({
           latencyMs?: number;
           error?: string;
         };
-        if (!res.ok) throw new Error(data.error || `Cloud brain failed (HTTP ${res.status})`);
+
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errBody.error || `Cloud brain failed (HTTP ${res.status})`);
+        }
+
+        let data: CloudBrainResp = {};
+        const ctype = res.headers.get('content-type') || '';
+        if (ctype.includes('text/event-stream') && res.body) {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+          let streamedText = '';
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const blocks = buffer.split('\n\n');
+            buffer = blocks.pop() || '';
+            for (const block of blocks) {
+              const line = block
+                .split('\n')
+                .find((l) => l.startsWith('data:'));
+              if (!line) continue;
+              const rawJson = line.slice(5).trim();
+              if (!rawJson) continue;
+              try {
+                const evt = JSON.parse(rawJson) as CloudBrainResp & { type?: string };
+                if (evt.type === 'delta' && evt.text) {
+                  streamedText += evt.text;
+                  setStreamingDraft({ prompt: userMsg.content, text: streamedText, model: activeModelName });
+                } else if (evt.type === 'done') {
+                  data = evt;
+                }
+              } catch {
+                // Skip malformed SSE frame
+              }
+            }
+          }
+          if (!data.text && streamedText) data.text = streamedText;
+        } else {
+          data = (await res.json()) as CloudBrainResp;
+        }
+
+        setStreamingDraft(null);
         const cloudFiles: GeneratedFile[] = (data.generatedFiles || []).map((f) => ({
           id: f.id || generateSafeId('file'),
           name: f.name,
@@ -929,7 +1129,7 @@ export function ChatView({
         return;
       }
 
-      // 2. Downloaded local IndexedDB model (lazy-loaded on demand, runs fully offline)
+      // 2. Downloaded local IndexedDB model (lazy-loaded on demand, smooth progressive token reveal)
       if (runLocalModel) {
         const loadedBrain = localSelectedVersion ? await onLoadLocalModel(localSelectedVersion) : null;
         const localPics = localSelectedVersion ? await onLoadLocalPictures(localSelectedVersion) : [];
@@ -942,6 +1142,17 @@ export function ChatView({
           localPics.length > 0 ? localPics : pictureSamples,
           { thinkingLevel }
         );
+        const tokensOut = res.text.match(/\S+\s*|\n+/g) || [res.text];
+        if (tokensOut.length > 4) {
+          let shown = '';
+          const step = tokensOut.length > 140 ? 6 : 3;
+          for (let i = 0; i < tokensOut.length; i += step) {
+            shown += tokensOut.slice(i, i + step).join('');
+            setStreamingDraft({ prompt: userMsg.content, text: shown, model: res.model });
+            await new Promise((resolve) => setTimeout(resolve, 14));
+          }
+        }
+        setStreamingDraft(null);
         const assistantMsg: MessageItem = {
           id: generateSafeId('msg'),
           conversationId: convId,
@@ -1074,15 +1285,19 @@ export function ChatView({
         status: 'error',
       });
     } finally {
+      setStreamingDraft(null);
       setIsSending(false);
     }
+  };
+  submitOverrideRef.current = (txt?: string) => {
+    void handleSubmit(undefined, txt);
   };
 
   return (
     <div className="flex h-[calc(100vh-4rem)] min-h-0">
       {/* Conversation History Column */}
       <div className="hidden lg:flex w-60 shrink-0 flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1623]">
-        <div className="p-3 border-b border-slate-200 dark:border-slate-800">
+        <div className="p-3 border-b border-slate-200 dark:border-slate-800 space-y-2">
           <button
             onClick={onNewConversation}
             className="w-full h-9 px-3 flex items-center justify-center gap-2 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors"
@@ -1090,16 +1305,27 @@ export function ChatView({
             <Plus className="w-3.5 h-3.5" />
             New conversation
           </button>
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" />
+            <input
+              value={chatSearch}
+              onChange={(e) => setChatSearch(e.target.value)}
+              placeholder="Search chats..."
+              className="w-full h-8 pl-8 pr-2.5 text-xs bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
+            />
+          </div>
         </div>
         <div className="flex-1 overflow-y-auto p-2 space-y-1">
-          {conversations.length === 0 ? (
+          {filteredConversations.length === 0 ? (
             <p className="px-2 py-4 text-xs text-slate-500 dark:text-slate-400">
-              {isGuest
-                ? 'Guest chats are temporary and disappear when you close this browser or app.'
-                : 'Conversations are saved automatically in IndexedDB and synced when signed in.'}
+              {chatSearch.trim()
+                ? 'No chats match your search.'
+                : isGuest
+                  ? 'Guest chats are temporary and disappear when you close this browser or app.'
+                  : 'Conversations are saved automatically in IndexedDB and synced when signed in.'}
             </p>
           ) : (
-            conversations.map((c) => (
+            filteredConversations.map((c) => (
               <div
                 key={c.id}
                 className={`group flex items-center justify-between gap-1 px-2.5 py-2 rounded-lg text-xs cursor-pointer transition-colors ${
@@ -1146,7 +1372,7 @@ export function ChatView({
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-3 border-b border-slate-200 dark:border-slate-800">
+            <div className="p-3 border-b border-slate-200 dark:border-slate-800 space-y-2">
               <button
                 type="button"
                 onClick={() => {
@@ -1158,12 +1384,23 @@ export function ChatView({
                 <Plus className="w-3.5 h-3.5" />
                 New chat
               </button>
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" />
+                <input
+                  value={chatSearch}
+                  onChange={(e) => setChatSearch(e.target.value)}
+                  placeholder="Search chats..."
+                  className="w-full h-8 pl-8 pr-2.5 text-xs bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
+                />
+              </div>
             </div>
             <div className="flex-1 overflow-y-auto p-2 space-y-1">
-              {conversations.length === 0 ? (
-                <p className="px-2 py-4 text-xs text-slate-500">No saved chats yet.</p>
+              {filteredConversations.length === 0 ? (
+                <p className="px-2 py-4 text-xs text-slate-500">
+                  {chatSearch.trim() ? 'No matching chats.' : 'No saved chats yet.'}
+                </p>
               ) : (
-                conversations.map((c) => (
+                filteredConversations.map((c) => (
                   <div
                     key={c.id}
                     onClick={() => {
@@ -1347,11 +1584,31 @@ export function ChatView({
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 flex-wrap">
             {messages.length > 0 && (
-              <span className="hidden sm:inline text-[11px] text-slate-500 tabular-nums whitespace-nowrap">
-                Context: {messages.length} turn{messages.length === 1 ? '' : 's'}
-              </span>
+              <>
+                <span className="hidden sm:inline text-[11px] text-slate-500 tabular-nums whitespace-nowrap mr-1">
+                  {messages.length} turn{messages.length === 1 ? '' : 's'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => exportActiveConversation('md')}
+                  title="Export conversation as Markdown"
+                  className="h-7 px-2 flex items-center gap-1 text-xs text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white border border-slate-200 dark:border-slate-700 rounded-md whitespace-nowrap"
+                >
+                  <Download className="w-3 h-3" />
+                  .md
+                </button>
+                <button
+                  type="button"
+                  onClick={() => exportActiveConversation('json')}
+                  title="Export conversation as JSON"
+                  className="h-7 px-2 flex items-center gap-1 text-xs text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white border border-slate-200 dark:border-slate-700 rounded-md whitespace-nowrap"
+                >
+                  <Download className="w-3 h-3" />
+                  .json
+                </button>
+              </>
             )}
             <button
               type="button"
@@ -1630,21 +1887,67 @@ export function ChatView({
                       {msg.visualSvg && <SvgPreviewCard visual={msg.visualSvg} />}
 
                       {msg.generatedFiles && msg.generatedFiles.length > 0 && (
-                        <div className="flex flex-wrap gap-2">
-                          {msg.generatedFiles.map((file) => (
-                            <button
-                              key={file.id}
-                              type="button"
-                              onClick={() => {
-                                const blob = new Blob([file.content], { type: file.mimeType });
-                                triggerDownload(blob, file.name);
-                              }}
-                              className="inline-flex items-center gap-2 px-3 py-2 text-xs font-medium bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 hover:border-blue-500 rounded-lg text-slate-800 dark:text-slate-200 transition-colors"
-                            >
-                              <Download className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                              {file.name}
-                            </button>
-                          ))}
+                        <div className="space-y-2">
+                          <div className="flex flex-wrap gap-2">
+                            {msg.generatedFiles.map((file) => {
+                              const previewKind = getPreviewKindFromFilename(file.name, file.mimeType);
+                              const isOpen = previewFileId === file.id;
+                              return (
+                                <div key={file.id} className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const blob = new Blob([file.content], { type: file.mimeType });
+                                      triggerDownload(blob, file.name);
+                                    }}
+                                    className="inline-flex items-center gap-2 px-3 py-2 text-xs font-medium bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 hover:border-blue-500 rounded-lg text-slate-800 dark:text-slate-200 transition-colors"
+                                  >
+                                    <Download className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                                    {file.name}
+                                  </button>
+                                  {previewKind && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setPreviewFileId(isOpen ? null : file.id)}
+                                      className={`inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium rounded-lg border transition-colors ${
+                                        isOpen
+                                          ? 'bg-blue-600 border-blue-600 text-white'
+                                          : 'bg-white dark:bg-[#111827] border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-blue-500'
+                                      }`}
+                                    >
+                                      <Eye className="w-3.5 h-3.5" />
+                                      {isOpen ? 'Hide' : 'Preview'}
+                                    </button>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                          {msg.generatedFiles.map((file) => {
+                            if (previewFileId !== file.id) return null;
+                            const kind = getPreviewKindFromFilename(file.name, file.mimeType);
+                            const doc = kind ? buildSandboxedPreviewDoc(kind, file.content) : null;
+                            if (!doc) return null;
+                            return (
+                              <div
+                                key={`${file.id}-preview`}
+                                className="rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-white"
+                              >
+                                <div className="px-3 py-1.5 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between text-[11px] text-slate-500">
+                                  <span className="font-mono">{file.name} — sandboxed preview</span>
+                                  <button type="button" onClick={() => setPreviewFileId(null)} className="hover:text-slate-900 dark:hover:text-white">
+                                    Close
+                                  </button>
+                                </div>
+                                <iframe
+                                  title={`Preview ${file.name}`}
+                                  sandbox=""
+                                  srcDoc={doc}
+                                  className="w-full h-72 border-0 bg-white"
+                                />
+                              </div>
+                            );
+                          })}
                         </div>
                       )}
 
@@ -1670,7 +1973,30 @@ export function ChatView({
               </div>
             ))}
 
-            {(isSending || isGeneratingVisual) && (
+            {streamingDraft && (
+              <>
+                <div className="flex flex-col items-end">
+                  <div className="max-w-[85%] rounded-2xl px-4 py-2.5 text-sm bg-blue-600 text-white whitespace-pre-wrap">
+                    {streamingDraft.prompt}
+                  </div>
+                </div>
+                <div className="flex flex-col items-start">
+                  <div className="w-full space-y-1.5">
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                      <span className="font-medium text-slate-700 dark:text-slate-300">{streamingDraft.model}</span>
+                      <span>· streaming</span>
+                    </div>
+                    <div className="prose prose-sm dark:prose-invert max-w-none text-slate-800 dark:text-slate-100 leading-relaxed">
+                      <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                        {streamingDraft.text || '…'}
+                      </ReactMarkdown>
+                    </div>
+                  </div>
+                </div>
+              </>
+            )}
+
+            {(isSending || isGeneratingVisual) && !streamingDraft && (
               <div className="flex items-center gap-2.5 text-sm text-slate-500 dark:text-slate-400">
                 <Loader2 className="w-4 h-4 animate-spin text-blue-600" />
                 <span>
@@ -1790,6 +2116,31 @@ export function ChatView({
                       {isRecording ? 'Listening' : isTranscribing ? 'Transcribing' : 'Voice'}
                     </span>
                   </button>
+                  <select
+                    aria-label="Dictation language"
+                    value={dictationLang}
+                    onChange={(e) => setDictationLang(e.target.value)}
+                    title="Voice dictation language"
+                    className="h-7 px-1.5 text-[11px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-700 dark:text-slate-200 focus:outline-none focus:border-blue-500"
+                  >
+                    {DICTATION_LANGUAGES.map((l) => (
+                      <option key={l.value} value={l.value}>
+                        {l.label}
+                      </option>
+                    ))}
+                  </select>
+                  <label
+                    className="hidden sm:inline-flex items-center gap-1 px-1.5 text-[11px] text-slate-500 dark:text-slate-400 cursor-pointer select-none whitespace-nowrap"
+                    title="Automatically send message when voice dictation stops"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={voiceAutoSend}
+                      onChange={(e) => setVoiceAutoSend(e.target.checked)}
+                      className="rounded border-slate-300 dark:border-slate-600 text-blue-600"
+                    />
+                    Auto-send
+                  </label>
                   <button
                     type="button"
                     onClick={handleGenerateVisual}

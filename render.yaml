@@ -3,11 +3,13 @@ services:
     name: ria
     runtime: node
     plan: free
-    buildCommand: npm install --include=dev && npm run build
+    buildCommand: npm install --include=dev --legacy-peer-deps && npm run build
     startCommand: node server.js
     healthCheckPath: /api/health
     autoDeploy: true
     envVars:
+      - key: NODE_VERSION
+        value: 22.24.0
       - key: NODE_ENV
         value: production
       - key: FIREBASE_PROJECT_ID

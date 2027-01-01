@@ -18,6 +18,9 @@ import {
   thinkingToTemperature,
   understandPrompt,
 } from './src/lib/riaThinking.ts';
+import { consolidateBrainSnapshot, type PendingBridgeInsight } from './src/lib/riaConsolidation.ts';
+
+const ADMIN_EMAIL = 'mulikatolafenwa822@gmail.com';
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
@@ -224,6 +227,149 @@ function getFirebaseRestConfig(): { projectId: string; databaseId: string } {
   };
 }
 
+// ---------- Zero-IAM Firebase ID Token Verification (Google JWKS + node:crypto RS256) ----------
+interface VerifiedFirebaseUser {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+}
+
+interface JwkEntry {
+  kid: string;
+  kty: string;
+  n: string;
+  e: string;
+  alg?: string;
+}
+
+const FIREBASE_JWKS_URL = 'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
+let cachedJwks: { keys: Map<string, crypto.KeyObject>; expiresAt: number } | null = null;
+let inflightJwksFetch: Promise<Map<string, crypto.KeyObject>> | null = null;
+
+async function getFirebasePublicKeys(forceRefresh = false): Promise<Map<string, crypto.KeyObject>> {
+  const now = Date.now();
+  if (!forceRefresh && cachedJwks && now < cachedJwks.expiresAt) {
+    return cachedJwks.keys;
+  }
+  if (inflightJwksFetch) return inflightJwksFetch;
+
+  inflightJwksFetch = (async () => {
+    try {
+      const res = await fetch(FIREBASE_JWKS_URL, { signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) });
+      if (!res.ok) throw new Error(`JWKS HTTP ${res.status}`);
+      const cacheHeader = res.headers.get('cache-control') || '';
+      const maxAgeMatch = cacheHeader.match(/max-age=(\d+)/i);
+      const ttlMs = maxAgeMatch ? Math.min(3600_000, Math.max(60_000, Number(maxAgeMatch[1]) * 1000)) : 3600_000;
+      const body = (await res.json()) as { keys?: JwkEntry[] };
+      const map = new Map<string, crypto.KeyObject>();
+      for (const jwk of body.keys ?? []) {
+        if (!jwk.kid || jwk.kty !== 'RSA') continue;
+        try {
+          map.set(jwk.kid, crypto.createPublicKey({ key: jwk as unknown as crypto.JsonWebKey, format: 'jwk' }));
+        } catch {
+          // Skip malformed key
+        }
+      }
+      cachedJwks = { keys: map, expiresAt: Date.now() + ttlMs };
+      return map;
+    } catch {
+      return cachedJwks?.keys ?? new Map();
+    } finally {
+      inflightJwksFetch = null;
+    }
+  })();
+
+  return inflightJwksFetch;
+}
+
+function decodeJwtPart<T>(segment: string): T | null {
+  try {
+    return JSON.parse(Buffer.from(segment, 'base64url').toString('utf8')) as T;
+  } catch {
+    return null;
+  }
+}
+
+async function verifyFirebaseIdToken(req: Request): Promise<VerifiedFirebaseUser | null> {
+  const header = req.headers.authorization || '';
+  if (!header.startsWith('Bearer ')) return null;
+  const token = header.slice(7).trim();
+  // Never confuse developer ria_live_* API keys with Firebase ID tokens
+  if (!token || token.startsWith('ria_live_')) return null;
+
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [headerB64, payloadB64, sigB64] = parts;
+
+  const jwtHeader = decodeJwtPart<{ alg?: string; kid?: string }>(headerB64);
+  if (!jwtHeader || jwtHeader.alg !== 'RS256' || !jwtHeader.kid) return null;
+
+  const payload = decodeJwtPart<{
+    aud?: string;
+    iss?: string;
+    sub?: string;
+    exp?: number;
+    iat?: number;
+    email?: string;
+    email_verified?: boolean;
+  }>(payloadB64);
+  if (!payload) return null;
+
+  const { projectId } = getFirebaseRestConfig();
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (payload.aud !== projectId) return null;
+  if (payload.iss !== `https://securetoken.google.com/${projectId}`) return null;
+  if (typeof payload.sub !== 'string' || payload.sub.length === 0 || payload.sub.length > 128) return null;
+  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) return null;
+  if (typeof payload.iat !== 'number' || payload.iat > nowSec + 60) return null;
+
+  let keys = await getFirebasePublicKeys(false);
+  let pubKey = keys.get(jwtHeader.kid);
+  if (!pubKey) {
+    keys = await getFirebasePublicKeys(true);
+    pubKey = keys.get(jwtHeader.kid);
+  }
+  if (!pubKey) return null;
+
+  try {
+    const signedData = Buffer.from(`${headerB64}.${payloadB64}`, 'utf8');
+    const signature = Buffer.from(sigB64, 'base64url');
+    const valid = crypto.verify('RSA-SHA256', signedData, pubKey, signature);
+    if (!valid) return null;
+  } catch {
+    return null;
+  }
+
+  return {
+    uid: payload.sub,
+    email: typeof payload.email === 'string' ? payload.email.toLowerCase() : '',
+    emailVerified: payload.email_verified === true,
+  };
+}
+
+function isAdminUser(user: VerifiedFirebaseUser | null): boolean {
+  return Boolean(user && user.email === ADMIN_EMAIL && user.emailVerified);
+}
+
+async function requireVerifiedUser(req: Request, res: Response): Promise<VerifiedFirebaseUser | null> {
+  const user = await verifyFirebaseIdToken(req);
+  if (!user) {
+    res.status(401).json({ error: 'Authentication required. Please sign in and retry.' });
+    return null;
+  }
+  return user;
+}
+
+async function requireAdmin(req: Request, res: Response): Promise<VerifiedFirebaseUser | null> {
+  const user = await requireVerifiedUser(req, res);
+  if (!user) return null;
+  if (!isAdminUser(user)) {
+    res.status(403).json({ error: 'Admin privileges with verified email are required for this action.' });
+    return null;
+  }
+  return user;
+}
+
 async function verifyApiKeyInFirestore(keyHash: string): Promise<RegisteredKey | null> {
   if (!/^[a-f0-9]{64}$/.test(keyHash)) return null;
   const inflight = inflightKeyLookups.get(keyHash);
@@ -400,6 +546,8 @@ app.get('/api/health', (_req: Request, res: Response) => {
     brainLoaded: Boolean(serverBrain),
     brainVersion: serverBrain?.version || null,
     picturesLoaded: serverPictures.length,
+    consolidationCycles: consolidationState.cycles,
+    lastConsolidationAt: consolidationState.lastRunAt ? new Date(consolidationState.lastRunAt).toISOString() : null,
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
     paystackConfigured: Boolean(process.env.PAYSTACK_SECRET_KEY),
     timestamp: new Date().toISOString(),
@@ -765,16 +913,27 @@ const RegisterKeySchema = z.object({
   status: z.enum(['active', 'revoked']).default('active'),
 });
 
-app.post('/api/keys/register', (req: Request, res: Response) => {
+app.post('/api/keys/register', async (req: Request, res: Response) => {
+  const user = await requireVerifiedUser(req, res);
+  if (!user) return;
   const parsed = RegisterKeySchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid key registration payload.' });
     return;
   }
+  if (parsed.data.ownerId !== user.uid && !isAdminUser(user)) {
+    res.status(403).json({ error: 'You can only register API keys for your own account.' });
+    return;
+  }
   const existing = apiKeyRegistry.get(parsed.data.keyHash);
+  if (existing && existing.ownerId !== user.uid && !isAdminUser(user)) {
+    res.status(403).json({ error: 'Cannot overwrite an API key owned by another account.' });
+    return;
+  }
   evictOldestIfNeeded(apiKeyRegistry, MAX_KEY_CACHE);
   apiKeyRegistry.set(parsed.data.keyHash, {
     ...parsed.data,
+    ownerId: isAdminUser(user) ? parsed.data.ownerId : user.uid,
     requestTimestamps: existing?.requestTimestamps ?? [],
     tokenBuckets: existing?.tokenBuckets ?? [],
     cachedAt: Date.now(),
@@ -784,13 +943,24 @@ app.post('/api/keys/register', (req: Request, res: Response) => {
   res.json({ ok: true });
 });
 
-app.delete('/api/keys/:keyHash', (req: Request, res: Response) => {
+app.delete('/api/keys/:keyHash', async (req: Request, res: Response) => {
+  const user = await requireVerifiedUser(req, res);
+  if (!user) return;
   const keyHash = String(req.params.keyHash || '');
   if (!/^[a-f0-9]{64}$/.test(keyHash)) {
     res.status(400).json({ error: 'Invalid key hash.' });
     return;
   }
   const existing = apiKeyRegistry.get(keyHash);
+  let ownerId = existing?.ownerId;
+  if (!ownerId) {
+    const fsEntry = await verifyApiKeyInFirestore(keyHash);
+    ownerId = fsEntry?.ownerId;
+  }
+  if (ownerId && ownerId !== user.uid && !isAdminUser(user)) {
+    res.status(403).json({ error: 'You can only revoke API keys owned by your account.' });
+    return;
+  }
   if (existing) {
     existing.status = 'revoked';
     existing.cachedAt = Date.now();
@@ -810,6 +980,82 @@ interface ServerBrainSnapshot {
   updatedAt: number;
 }
 let serverBrain: ServerBrainSnapshot | null = null;
+
+const MAX_PENDING_INSIGHTS = 25;
+const MAX_DISMISSED_PROMPTS = 200;
+
+const consolidationState: {
+  cycles: number;
+  lastRunAt: number;
+  lastDurationMs: number;
+  totalApproved: number;
+  pendingInsights: PendingBridgeInsight[];
+  dismissedPrompts: Set<string>;
+  recentInsights: string[];
+} = {
+  cycles: 0,
+  lastRunAt: 0,
+  lastDurationMs: 0,
+  totalApproved: 0,
+  pendingInsights: [],
+  dismissedPrompts: new Set<string>(),
+  recentInsights: [],
+};
+
+const CONSOLIDATION_INTERVAL_MS = 10 * 60_000;
+const CONSOLIDATION_COOLDOWN_MS = 30_000;
+
+function serializeConsolidationState(includePending: boolean) {
+  return {
+    cycles: consolidationState.cycles,
+    lastRunAt: consolidationState.lastRunAt || null,
+    lastDurationMs: consolidationState.lastDurationMs,
+    totalApproved: consolidationState.totalApproved,
+    pendingInsightCount: consolidationState.pendingInsights.length,
+    recentInsights: consolidationState.recentInsights,
+    ...(includePending ? { pendingInsights: consolidationState.pendingInsights } : {}),
+  };
+}
+
+function runServerConsolidation(maxNewBridges = 3) {
+  if (!serverBrain || serverBrain.knowledge.length < 2) return null;
+  const existingInsightPrompts = new Set<string>([
+    ...consolidationState.pendingInsights.map((p) => p.prompt.toLowerCase().trim()),
+    ...Array.from(consolidationState.dismissedPrompts),
+  ]);
+  const result = consolidateBrainSnapshot(serverBrain, {
+    maxNewBridges,
+    existingInsightPrompts,
+  });
+  consolidationState.cycles += 1;
+  consolidationState.lastRunAt = Date.now();
+  consolidationState.lastDurationMs = result.elapsedMs;
+  if (result.newBridges.length > 0) {
+    const existingIds = new Set(consolidationState.pendingInsights.map((p) => p.id));
+    for (const bridge of result.newBridges) {
+      if (existingIds.has(bridge.id)) continue;
+      consolidationState.pendingInsights.unshift(bridge);
+      existingIds.add(bridge.id);
+    }
+    if (consolidationState.pendingInsights.length > MAX_PENDING_INSIGHTS) {
+      consolidationState.pendingInsights = consolidationState.pendingInsights.slice(0, MAX_PENDING_INSIGHTS);
+    }
+  }
+  if (result.insights.length > 0) {
+    consolidationState.recentInsights = [...result.insights, ...consolidationState.recentInsights].slice(0, 10);
+  }
+  return result;
+}
+
+// Gentle idle consolidation while the server is awake (proposes pending insights for Admin approval)
+setInterval(() => {
+  if (!serverBrain) return;
+  try {
+    runServerConsolidation(2);
+  } catch {
+    // Keep server healthy on unexpected consolidation errors
+  }
+}, CONSOLIDATION_INTERVAL_MS).unref();
 
 interface ServerPictureSample {
   id: string;
@@ -846,7 +1092,96 @@ function fsBool(fields: Record<string, FirestoreRestField> | undefined, key: str
   return Boolean(fields?.[key]?.booleanValue);
 }
 
-// Auto-hydrate published Cloud Brain from Firestore after Render cold starts / redeploys
+// ---------- Allowlisted Hugging Face Hub Weights Loader (SSRF & 512MB RAM guard) ----------
+const MAX_EXTERNAL_WEIGHTS_BYTES = 180 * 1024 * 1024;
+const HF_TIMEOUT_MS = 15_000;
+
+function isAllowedHuggingFaceHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return (
+    h === 'huggingface.co' ||
+    h === 'cdn-lfs.huggingface.co' ||
+    h === 'cdn-lfs-us-1.huggingface.co' ||
+    h.endsWith('.hf.co')
+  );
+}
+
+async function fetchHuggingFaceWeights(weightsUrl: string): Promise<string | null> {
+  let currentUrl = weightsUrl.trim();
+  for (let hops = 0; hops < 4; hops++) {
+    let parsed: URL;
+    try {
+      parsed = new URL(currentUrl);
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== 'https:' || !isAllowedHuggingFaceHost(parsed.hostname)) {
+      return null;
+    }
+    const res = await fetch(parsed.toString(), {
+      redirect: 'manual',
+      signal: AbortSignal.timeout(HF_TIMEOUT_MS),
+      headers: { Accept: 'application/json' },
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      if (!loc) return null;
+      currentUrl = new URL(loc, parsed).toString();
+      continue;
+    }
+    if (!res.ok) return null;
+    const lenHeader = Number(res.headers.get('content-length') || '0');
+    if (Number.isFinite(lenHeader) && lenHeader > MAX_EXTERNAL_WEIGHTS_BYTES) {
+      console.warn(`Blocked Hugging Face weights exceeding ${MAX_EXTERNAL_WEIGHTS_BYTES} byte RAM safety cap.`);
+      return null;
+    }
+    if (!res.body) return null;
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_EXTERNAL_WEIGHTS_BYTES) {
+          await reader.cancel();
+          console.warn('Aborted Hugging Face weights stream exceeding RAM safety cap.');
+          return null;
+        }
+        chunks.push(value);
+      }
+    }
+    return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8');
+  }
+  return null;
+}
+
+function hydrateServerBrainPayload(
+  version: string,
+  assembled: {
+    vocab?: string[];
+    ngrams?: Record<string, Array<[string, number]>>;
+    trigrams?: Record<string, Array<[string, number]>>;
+    knowledge?: Array<{ intent?: string; prompt?: string; response?: string }>;
+  }
+): ServerBrainSnapshot | null {
+  if (!Array.isArray(assembled.knowledge)) return null;
+  return {
+    version: version.slice(0, 32),
+    vocab: Array.isArray(assembled.vocab) ? assembled.vocab.slice(0, 2200) : [],
+    ngrams: assembled.ngrams && typeof assembled.ngrams === 'object' ? assembled.ngrams : {},
+    trigrams: assembled.trigrams && typeof assembled.trigrams === 'object' ? assembled.trigrams : {},
+    knowledge: assembled.knowledge.slice(0, 380).map((k) => ({
+      intent: String(k.intent || 'general').slice(0, 64),
+      prompt: String(k.prompt || '').slice(0, 600),
+      response: String(k.response || '').slice(0, 4000),
+    })),
+    updatedAt: Date.now(),
+  };
+}
+
+// Auto-hydrate published Cloud Brain from Hugging Face Hub or Firestore after Render cold starts / redeploys
 async function ensureServerBrain(): Promise<ServerBrainSnapshot | null> {
   if (serverBrain && Date.now() - serverBrain.updatedAt < BRAIN_REFRESH_TTL_MS) {
     return serverBrain;
@@ -864,6 +1199,31 @@ async function ensureServerBrain(): Promise<ServerBrainSnapshot | null> {
       if (!fields || !fsBool(fields, 'isPublic')) return serverBrain;
 
       const version = fsStr(fields, 'version') || '1.0.0';
+      const storageBackend = fsStr(fields, 'storageBackend');
+      const weightsUrl = fsStr(fields, 'weightsUrl');
+
+      // Prefer allowlisted Hugging Face Hub URL when configured, with automatic Firestore fallback
+      if (storageBackend === 'huggingface' && weightsUrl) {
+        const hfJson = await fetchHuggingFaceWeights(weightsUrl);
+        if (hfJson) {
+          try {
+            const parsed = JSON.parse(hfJson) as {
+              vocab?: string[];
+              ngrams?: Record<string, Array<[string, number]>>;
+              trigrams?: Record<string, Array<[string, number]>>;
+              knowledge?: Array<{ intent?: string; prompt?: string; response?: string }>;
+            };
+            const hydrated = hydrateServerBrainPayload(version, parsed);
+            if (hydrated) {
+              serverBrain = hydrated;
+              return serverBrain;
+            }
+          } catch {
+            // Fall through to Firestore shards
+          }
+        }
+      }
+
       const shardCount = Math.min(20, Math.max(1, fsNum(fields, 'shardCount') || 1));
       const safeVer = version.trim().replace(/[^a-zA-Z0-9_-]/g, '_');
 
@@ -888,20 +1248,10 @@ async function ensureServerBrain(): Promise<ServerBrainSnapshot | null> {
         trigrams?: Record<string, Array<[string, number]>>;
         knowledge?: Array<{ intent?: string; prompt?: string; response?: string }>;
       };
-      if (!Array.isArray(assembled.knowledge)) return serverBrain;
-
-      serverBrain = {
-        version: version.slice(0, 32),
-        vocab: Array.isArray(assembled.vocab) ? assembled.vocab.slice(0, 1800) : [],
-        ngrams: assembled.ngrams && typeof assembled.ngrams === 'object' ? assembled.ngrams : {},
-        trigrams: assembled.trigrams && typeof assembled.trigrams === 'object' ? assembled.trigrams : {},
-        knowledge: assembled.knowledge.slice(0, 350).map((k) => ({
-          intent: String(k.intent || 'general').slice(0, 64),
-          prompt: String(k.prompt || '').slice(0, 600),
-          response: String(k.response || '').slice(0, 4000),
-        })),
-        updatedAt: Date.now(),
-      };
+      const hydrated = hydrateServerBrainPayload(version, assembled);
+      if (hydrated) {
+        serverBrain = hydrated;
+      }
       return serverBrain;
     } catch {
       return serverBrain;
@@ -1000,7 +1350,9 @@ function scoreLocalTokens(query: string, doc: string): number {
   return hits / Math.sqrt(qSet.size * dSet.size);
 }
 
-app.post('/api/brain/sync', (req: Request, res: Response) => {
+app.post('/api/brain/sync', async (req: Request, res: Response) => {
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
   const body = req.body as {
     version?: string;
     vocab?: string[];
@@ -1012,22 +1364,18 @@ app.post('/api/brain/sync', (req: Request, res: Response) => {
     res.status(400).json({ error: 'Invalid brain sync payload.' });
     return;
   }
-  serverBrain = {
-    version: body.version.slice(0, 32),
-    vocab: Array.isArray(body.vocab) ? body.vocab.slice(0, 1800) : [],
-    ngrams: body.ngrams && typeof body.ngrams === 'object' ? body.ngrams : {},
-    trigrams: body.trigrams && typeof body.trigrams === 'object' ? body.trigrams : {},
-    knowledge: body.knowledge.slice(0, 350).map((k) => ({
-      intent: String(k.intent || 'general').slice(0, 64),
-      prompt: String(k.prompt || '').slice(0, 600),
-      response: String(k.response || '').slice(0, 4000),
-    })),
-    updatedAt: Date.now(),
-  };
+  const hydrated = hydrateServerBrainPayload(body.version, body);
+  if (!hydrated) {
+    res.status(400).json({ error: 'Invalid brain knowledge entries.' });
+    return;
+  }
+  serverBrain = hydrated;
   res.json({ ok: true, version: serverBrain.version, knowledgeCount: serverBrain.knowledge.length });
 });
 
-app.post('/api/brain/pictures-sync', (req: Request, res: Response) => {
+app.post('/api/brain/pictures-sync', async (req: Request, res: Response) => {
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
   const body = req.body as { pictures?: Array<Partial<ServerPictureSample>> };
   if (!body || !Array.isArray(body.pictures)) {
     res.status(400).json({ error: 'Invalid pictures sync payload.' });
@@ -1045,13 +1393,105 @@ app.post('/api/brain/pictures-sync', (req: Request, res: Response) => {
   res.json({ ok: true, count: serverPictures.length });
 });
 
-app.get('/api/brain/status', async (_req: Request, res: Response) => {
-  await Promise.all([ensureServerBrain(), ensureServerPictures()]);
+app.get('/api/brain/status', async (req: Request, res: Response) => {
+  const [user] = await Promise.all([
+    verifyFirebaseIdToken(req),
+    ensureServerBrain(),
+    ensureServerPictures(),
+  ]);
+  const admin = isAdminUser(user);
   res.json({
     deployed: Boolean(serverBrain),
     version: serverBrain?.version || null,
     knowledgeCount: serverBrain?.knowledge.length || 0,
     pictureCount: serverPictures.length,
+    pendingInsightCount: consolidationState.pendingInsights.length,
+    consolidation: serializeConsolidationState(admin),
+  });
+});
+
+// Trigger one bounded self-reflection pass on demand (Admin only, 30s cooldown protects Render CPU)
+app.post('/api/brain/consolidate', async (req: Request, res: Response) => {
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
+  await ensureServerBrain();
+  if (!serverBrain || serverBrain.knowledge.length < 2) {
+    res.status(409).json({ error: 'No published brain loaded to consolidate yet.' });
+    return;
+  }
+  const waitMs = CONSOLIDATION_COOLDOWN_MS - (Date.now() - consolidationState.lastRunAt);
+  if (consolidationState.lastRunAt > 0 && waitMs > 0) {
+    res.status(429).json({
+      error: `Consolidation cooldown active. Retry in ${Math.ceil(waitMs / 1000)}s.`,
+      consolidation: serializeConsolidationState(true),
+    });
+    return;
+  }
+  const result = runServerConsolidation(3);
+  res.json({
+    ok: true,
+    result,
+    consolidation: serializeConsolidationState(true),
+  });
+});
+
+const InsightDecisionSchema = z.object({
+  id: z.string().min(3).max(64),
+  decision: z.enum(['approve', 'reject']),
+});
+
+// Admin-only approval/rejection of pending autonomous reflection insights
+app.post('/api/brain/consolidate/decision', async (req: Request, res: Response) => {
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
+  const parsed = InsightDecisionSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid insight decision payload.' });
+    return;
+  }
+  const idx = consolidationState.pendingInsights.findIndex((p) => p.id === parsed.data.id);
+  if (idx === -1) {
+    res.status(404).json({ error: 'Pending insight not found or already reviewed.' });
+    return;
+  }
+  const [insight] = consolidationState.pendingInsights.splice(idx, 1);
+
+  if (parsed.data.decision === 'approve') {
+    if (serverBrain) {
+      const exists = serverBrain.knowledge.some(
+        (k) => k.prompt.toLowerCase().trim() === insight.prompt.toLowerCase().trim()
+      );
+      if (!exists) {
+        serverBrain.knowledge.push({
+          intent: 'self_reflection',
+          prompt: insight.prompt,
+          response: insight.response,
+        });
+        if (serverBrain.knowledge.length > 380) {
+          serverBrain.knowledge = serverBrain.knowledge.slice(-380);
+        }
+        serverBrain.updatedAt = Date.now();
+      }
+    }
+    consolidationState.totalApproved += 1;
+    consolidationState.recentInsights = [
+      `Approved ${insight.label}`,
+      ...consolidationState.recentInsights,
+    ].slice(0, 10);
+  } else {
+    consolidationState.dismissedPrompts.add(insight.prompt.toLowerCase().trim());
+    if (consolidationState.dismissedPrompts.size > MAX_DISMISSED_PROMPTS) {
+      const oldest = consolidationState.dismissedPrompts.values().next().value;
+      if (oldest !== undefined) consolidationState.dismissedPrompts.delete(oldest);
+    }
+  }
+
+  res.json({
+    ok: true,
+    decision: parsed.data.decision,
+    insight,
+    knowledgeCount: serverBrain?.knowledge.length || 0,
+    consolidation: serializeConsolidationState(true),
   });
 });
 
@@ -1118,6 +1558,7 @@ const BrainChatSchema = z.object({
     )
     .max(20)
     .optional(),
+  stream: z.boolean().optional(),
   attachments: z
     .array(
       z.object({
@@ -1132,13 +1573,62 @@ const BrainChatSchema = z.object({
     .optional(),
 });
 
-// Lightweight Cloud Brain inference (no browser model download required)
+async function sendBrainChatPayload(
+  res: Response,
+  wantStream: boolean,
+  payload: {
+    text: string;
+    model: string;
+    thinkingSummary: string;
+    confidence: number;
+    isUnknown: boolean;
+    strategy: string;
+    generatedFiles: Array<{ id: string; name: string; mimeType: string; content: string; createdAt: number }>;
+    visualSvg?: { title: string; svg: string; description: string; css?: string };
+    tokens: { input: number; output: number; thinking: number; total: number };
+    latencyMs: number;
+  }
+) {
+  if (!wantStream) {
+    res.json(payload);
+    return;
+  }
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  const text = payload.text || '';
+  const pieces = text.match(/\S+\s*|\n+/g) || [text];
+  const chunkSize = pieces.length > 160 ? 5 : pieces.length > 60 ? 3 : 2;
+  let closed = false;
+  res.on('close', () => {
+    closed = true;
+  });
+
+  for (let i = 0; i < pieces.length; i += chunkSize) {
+    if (closed) return;
+    const chunk = pieces.slice(i, i + chunkSize).join('');
+    res.write(`data: ${JSON.stringify({ type: 'delta', text: chunk })}\n\n`);
+    if (i + chunkSize < pieces.length) {
+      await new Promise((resolve) => setTimeout(resolve, 16));
+    }
+  }
+  if (!closed) {
+    res.write(`data: ${JSON.stringify({ type: 'done', ...payload })}\n\n`);
+    res.end();
+  }
+}
+
+// Lightweight Cloud Brain inference (no browser model download required; optional SSE streaming)
 app.post('/api/brain/chat', async (req: Request, res: Response) => {
   const parsed = BrainChatSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid cloud brain request payload.' });
     return;
   }
+  const wantStream = parsed.data.stream === true;
   const startedAt = Date.now();
   await ensureServerBrain();
   if (understandPrompt(parsed.data.message).intentType === 'visual_gen') {
@@ -1161,7 +1651,7 @@ app.post('/api/brain/chat', async (req: Request, res: Response) => {
     const input = estimateTokens(message);
     const output = estimateTokens(text);
     thoughts.push(`Evaluated arithmetic: ${strippedMath} = ${mathVal}`);
-    res.json({
+    await sendBrainChatPayload(res, wantStream, {
       text,
       model: modelName,
       thinkingSummary: thoughts.join('\n'),
@@ -1245,7 +1735,7 @@ app.post('/api/brain/chat', async (req: Request, res: Response) => {
       const input = estimateTokens(message + chatHistory.slice(-6).map((h) => h.content).join(' '));
       const output = estimateTokens(multiTurn.reply);
       const thinking = estimateTokens(thoughts.join(' '));
-      res.json({
+      await sendBrainChatPayload(res, wantStream, {
         text: multiTurn.reply,
         model: modelName,
         thinkingSummary: thoughts.join('\n'),
@@ -1302,7 +1792,7 @@ app.post('/api/brain/chat', async (req: Request, res: Response) => {
   const input = estimateTokens(message + chatHistory.slice(-4).map((h) => h.content).join(' '));
   const output = estimateTokens(text);
   const thinking = estimateTokens(thoughts.join(' '));
-  res.json({
+  await sendBrainChatPayload(res, wantStream, {
     text,
     model: modelName,
     thinkingSummary: thoughts.join('\n'),

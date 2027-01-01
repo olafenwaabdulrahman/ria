@@ -204,7 +204,7 @@ service cloud.firestore {
         && data.isPublic is bool
         && isBoundedString(data.notes, 0, 1000)
         && (!('weightsUrl' in data) || isBoundedString(data.weightsUrl, 0, 500))
-        && (!('storageBackend' in data) || data.storageBackend in ['firestore-shards', 'firebase-storage', 'cloudflare-r2', 'supabase', 'github-release', 'custom-url'])
+        && (!('storageBackend' in data) || data.storageBackend in ['firestore-shards', 'firebase-storage', 'cloudflare-r2', 'supabase', 'github-release', 'huggingface', 'custom-url'])
         && data.updatedAt is timestamp;
     }
 

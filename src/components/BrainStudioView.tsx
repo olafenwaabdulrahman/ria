@@ -21,6 +21,7 @@ import {
   Lock,
   Pencil,
   Plus,
+  RefreshCw,
   Trash2,
   Upload,
   X,
@@ -36,6 +37,7 @@ import {
 import { triggerDownload } from '../lib/sourceExporter';
 import type {
   LearningQueueItem,
+  PendingInsightItem,
   RiaBrainManifest,
   RiaPictureSample,
   RiaTrainingSample,
@@ -100,6 +102,18 @@ interface BrainStudioViewProps {
     correctedResponse?: string,
     intentOverride?: string
   ) => Promise<void>;
+  consolidationStatus?: {
+    cycles: number;
+    lastRunAt: number | null;
+    lastDurationMs: number;
+    totalApproved: number;
+    pendingInsightCount: number;
+    recentInsights: string[];
+    pendingInsights: PendingInsightItem[];
+  } | null;
+  onRefreshBrainStatus?: () => Promise<void>;
+  onRunConsolidation?: () => Promise<{ message: string; ok: boolean }>;
+  onDecideInsight?: (insight: PendingInsightItem, decision: 'approve' | 'reject') => Promise<void>;
 }
 
 function SafeSvgThumbnail({ svg, title }: { svg: string; title: string }) {
@@ -181,10 +195,24 @@ export function BrainStudioView({
   onLoadStarterCorpus,
   onTrainAndDeploy,
   onReviewQueueItem,
+  consolidationStatus,
+  onRefreshBrainStatus,
+  onRunConsolidation,
+  onDecideInsight,
 }: BrainStudioViewProps) {
   const [subTab, setSubTab] = useState<'platform' | 'overview' | 'corpus' | 'pictures' | 'queue'>(
     isAdmin ? 'platform' : 'overview'
   );
+  const [consolidating, setConsolidating] = useState(false);
+  const [consolidationNotice, setConsolidationNotice] = useState<string | null>(null);
+  const [decidingInsightId, setDecidingInsightId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isAdmin && onRefreshBrainStatus) {
+      onRefreshBrainStatus().catch(() => {});
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAdmin]);
 
   // Direct Teaching Platform state
   const [teachPrompt, setTeachPrompt] = useState('');
@@ -985,6 +1013,125 @@ export function BrainStudioView({
               </div>
             )}
           </div>
+
+          {/* Autonomous Reflection & Approval Queue */}
+          <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                  Autonomous reflection &amp; pending insights
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Cross-concept insights proposed during idle self-consolidation wait here for your approval before entering ria&apos;s published corpus.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                {onRefreshBrainStatus && (
+                  <button
+                    type="button"
+                    onClick={() => onRefreshBrainStatus().catch(() => {})}
+                    className="h-8 px-2.5 inline-flex items-center gap-1 text-xs border border-slate-200 dark:border-slate-700 rounded-md text-slate-600 dark:text-slate-300 hover:border-blue-500"
+                    title="Refresh status"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                {onRunConsolidation && (
+                  <button
+                    type="button"
+                    disabled={consolidating}
+                    onClick={async () => {
+                      setConsolidating(true);
+                      setConsolidationNotice(null);
+                      try {
+                        const result = await onRunConsolidation();
+                        setConsolidationNotice(result.message);
+                      } catch (err) {
+                        setConsolidationNotice(err instanceof Error ? err.message : 'Consolidation failed.');
+                      } finally {
+                        setConsolidating(false);
+                      }
+                    }}
+                    className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium bg-slate-900 dark:bg-white text-white dark:text-slate-900 rounded-md disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {consolidating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Cpu className="w-3.5 h-3.5" />}
+                    {consolidating ? 'Running...' : 'Run consolidation now'}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="px-5 py-3 bg-slate-50/70 dark:bg-slate-900/50 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center gap-5 text-xs text-slate-600 dark:text-slate-400 tabular-nums">
+              <span>Cycles: <strong className="text-slate-900 dark:text-white">{consolidationStatus?.cycles ?? 0}</strong></span>
+              <span>Last pass: <strong className="text-slate-900 dark:text-white">{consolidationStatus?.lastDurationMs ?? 0} ms</strong></span>
+              <span>Pending review: <strong className="text-slate-900 dark:text-white">{consolidationStatus?.pendingInsights.length ?? consolidationStatus?.pendingInsightCount ?? 0}</strong></span>
+              <span>Approved: <strong className="text-slate-900 dark:text-white">{consolidationStatus?.totalApproved ?? 0}</strong></span>
+              {consolidationNotice && (
+                <span className="text-blue-600 dark:text-blue-400 font-medium">{consolidationNotice}</span>
+              )}
+            </div>
+
+            {!consolidationStatus || consolidationStatus.pendingInsights.length === 0 ? (
+              <div className="p-8 text-center text-sm text-slate-500">
+                No pending cross-concept insights yet. Click &ldquo;Run consolidation now&rdquo; or let idle server passes propose new connections.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                {consolidationStatus.pendingInsights.map((insight) => (
+                  <div key={insight.id} className="p-5 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-medium text-blue-600 dark:text-blue-400">{insight.label}</span>
+                      <span className="text-slate-500 font-mono">
+                        shared: {insight.sharedTopics.join(', ')}
+                      </span>
+                    </div>
+                    <div className="text-sm font-medium text-slate-900 dark:text-white">{insight.prompt}</div>
+                    <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">{insight.response}</p>
+                    <div className="flex justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={decidingInsightId === insight.id}
+                        onClick={async () => {
+                          if (!onDecideInsight) return;
+                          setDecidingInsightId(insight.id);
+                          try {
+                            await onDecideInsight(insight, 'reject');
+                          } catch (err) {
+                            setConsolidationNotice(err instanceof Error ? err.message : 'Could not dismiss insight.');
+                          } finally {
+                            setDecidingInsightId(null);
+                          }
+                        }}
+                        className="h-8 px-3 text-xs border border-slate-200 dark:border-slate-700 rounded-md text-slate-600 dark:text-slate-300 hover:text-rose-500 disabled:opacity-50"
+                      >
+                        Dismiss
+                      </button>
+                      <button
+                        type="button"
+                        disabled={decidingInsightId === insight.id}
+                        onClick={async () => {
+                          if (!onDecideInsight) return;
+                          setDecidingInsightId(insight.id);
+                          try {
+                            await onDecideInsight(insight, 'approve');
+                            setConsolidationNotice(`Approved "${insight.label}" and added it to corpus.`);
+                          } catch (err) {
+                            setConsolidationNotice(err instanceof Error ? err.message : 'Could not approve insight.');
+                          } finally {
+                            setDecidingInsightId(null);
+                          }
+                        }}
+                        className="h-8 px-3.5 inline-flex items-center gap-1.5 text-xs font-medium bg-emerald-600 hover:bg-emerald-700 text-white rounded-md disabled:opacity-50"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        Approve &amp; publish
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -1136,19 +1283,20 @@ export function BrainStudioView({
                   className="w-full h-9 px-3 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
                 >
                   <option value="firestore-shards">Firestore sharded docs (current default, up to ~7 MB)</option>
+                  <option value="huggingface">Hugging Face Hub (allowlisted HTTPS loader, 180 MB RAM cap)</option>
                   <option value="cloudflare-r2">Cloudflare R2 (object storage, zero egress fees)</option>
                   <option value="firebase-storage">Firebase Cloud Storage / GCS (multi-GB blobs)</option>
                   <option value="supabase">Supabase Storage (Postgres + object buckets)</option>
-                  <option value="github-release">GitHub Releases / Hugging Face Hub (free CDN)</option>
+                  <option value="github-release">GitHub Releases (free CDN)</option>
                   <option value="custom-url">Custom HTTPS weights URL</option>
                 </select>
               </div>
               <div>
-                <label className="block text-xs text-slate-500 mb-1">External weights URL (optional for &gt;1 MB)</label>
+                <label className="block text-xs text-slate-500 mb-1">External weights URL (Hugging Face JSON / blob)</label>
                 <input
                   value={weightsUrl}
                   onChange={(e) => setWeightsUrl(e.target.value)}
-                  placeholder="https://cdn.example.com/ria-core-v2.bin"
+                  placeholder="https://huggingface.co/you/ria-core/resolve/main/weights.json"
                   className="w-full h-9 px-3 text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
                 />
               </div>
@@ -1156,12 +1304,12 @@ export function BrainStudioView({
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400">
               <div className="space-y-1">
-                <div className="font-medium text-slate-900 dark:text-white">Cloudflare R2 / Firebase Storage</div>
-                <p>Store binary weights (`.bin` / Int8 `.json.gz`) as single blobs up to gigabytes while keeping only tiny metadata in Firestore.</p>
+                <div className="font-medium text-slate-900 dark:text-white">Hugging Face Hub + 512 MB RAM</div>
+                <p>The server loads allowlisted `huggingface.co` / `*.hf.co` HTTPS JSON weights up to 180 MB safely. Past ~200 MB, quantize to Int8/Int4, stream shards, or move to higher-RAM compute.</p>
               </div>
               <div className="space-y-1">
-                <div className="font-medium text-slate-900 dark:text-white">GitHub Releases / Hugging Face</div>
-                <p>Free versioned hosting for open-source models with fast global CDN delivery — ideal for Netlify and offline browser downloads.</p>
+                <div className="font-medium text-slate-900 dark:text-white">Cloudflare R2 / Firebase Storage</div>
+                <p>Store binary weights (`.bin` / Int8 `.json.gz`) as single blobs up to gigabytes while keeping only tiny metadata in Firestore.</p>
               </div>
               <div className="space-y-1">
                 <div className="font-medium text-slate-900 dark:text-white">Browser IndexedDB / OPFS</div>

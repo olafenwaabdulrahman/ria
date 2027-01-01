@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Download, Plus, Search, Trash2, Upload } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { CheckSquare, Download, Plus, Search, Sparkles, Square, Trash2, Upload } from 'lucide-react';
 import type { GeneratedFile, MemoryEntry } from '../lib/types';
 import { wasmSearchMemories } from '../lib/riaLocalEngine';
 import { estimateTokenCount } from '../lib/plans';
@@ -10,22 +10,50 @@ interface MemoryViewProps {
   files: GeneratedFile[];
   onAddMemory: (item: { title: string; content: string; category: MemoryEntry['category']; sourceType: MemoryEntry['sourceType'] }) => Promise<void>;
   onDeleteMemory: (id: string) => Promise<void>;
+  onBulkDeleteMemories?: (ids: string[]) => Promise<void>;
   onDeleteFile: (id: string) => Promise<void>;
 }
+
+const CATEGORIES: Array<{ id: 'all' | MemoryEntry['category']; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'fact', label: 'Fact' },
+  { id: 'preference', label: 'Preference' },
+  { id: 'document', label: 'Document' },
+  { id: 'code', label: 'Code' },
+  { id: 'contact', label: 'Contact' },
+  { id: 'email', label: 'Email' },
+];
 
 export function MemoryView({
   memories,
   files,
   onAddMemory,
   onDeleteMemory,
+  onBulkDeleteMemories,
   onDeleteFile,
 }: MemoryViewProps) {
   const [title, setTitle] = useState('');
   const [content, setContent] = useState('');
   const [category, setCategory] = useState<MemoryEntry['category']>('fact');
+  const [activeFilter, setActiveFilter] = useState<'all' | MemoryEntry['category']>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [wasmResults, setWasmResults] = useState<Array<{ item: MemoryEntry; score: number }> | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [cleanupNotice, setCleanupNotice] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [cleaning, setCleaning] = useState(false);
+
+  const duplicateIds = useMemo(() => {
+    const sorted = [...memories].sort((a, b) => b.updatedAt - a.updatedAt);
+    const seen = new Set<string>();
+    const dupes: string[] = [];
+    for (const m of sorted) {
+      const sig = `${m.title.trim().toLowerCase()}||${m.content.trim().toLowerCase().replace(/\s+/g, ' ')}`;
+      if (seen.has(sig)) dupes.push(m.id);
+      else seen.add(sig);
+    }
+    return dupes;
+  }, [memories]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -59,11 +87,92 @@ export function MemoryView({
       setWasmResults(null);
       return;
     }
-    const res = await wasmSearchMemories(searchQuery.trim(), memories, 8);
+    const res = await wasmSearchMemories(searchQuery.trim(), memories, 16);
     setWasmResults(res);
   };
 
-  const displayedMemories = wasmResults ? wasmResults.map((r) => r.item) : memories;
+  const displayedMemories = useMemo(() => {
+    let base = wasmResults ? wasmResults.map((r) => r.item) : memories;
+    if (activeFilter !== 'all') {
+      base = base.filter((m) => m.category === activeFilter);
+    }
+    if (!wasmResults && searchQuery.trim()) {
+      const q = searchQuery.trim().toLowerCase();
+      base = base.filter(
+        (m) =>
+          m.title.toLowerCase().includes(q) ||
+          m.content.toLowerCase().includes(q) ||
+          m.category.toLowerCase().includes(q)
+      );
+    }
+    return base;
+  }, [memories, wasmResults, activeFilter, searchQuery]);
+
+  const toggleSelect = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const allDisplayedSelected =
+    displayedMemories.length > 0 && displayedMemories.every((m) => selectedIds.has(m.id));
+
+  const toggleSelectAllDisplayed = () => {
+    if (allDisplayedSelected) {
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        displayedMemories.forEach((m) => next.delete(m.id));
+        return next;
+      });
+    } else {
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        displayedMemories.forEach((m) => next.add(m.id));
+        return next;
+      });
+    }
+  };
+
+  const deleteIds = async (ids: string[]) => {
+    if (ids.length === 0) return;
+    setCleaning(true);
+    try {
+      if (onBulkDeleteMemories) {
+        await onBulkDeleteMemories(ids);
+      } else {
+        for (const id of ids) {
+          await onDeleteMemory(id);
+        }
+      }
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        ids.forEach((id) => next.delete(id));
+        return next;
+      });
+      setWasmResults(null);
+    } finally {
+      setCleaning(false);
+    }
+  };
+
+  const handleBulkDelete = async () => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+    await deleteIds(ids);
+    setCleanupNotice(`Deleted ${ids.length} selected memor${ids.length === 1 ? 'y' : 'ies'}.`);
+  };
+
+  const handleRemoveDuplicates = async () => {
+    if (duplicateIds.length === 0) {
+      setCleanupNotice('No duplicate memories found.');
+      return;
+    }
+    await deleteIds(duplicateIds);
+    setCleanupNotice(`Removed ${duplicateIds.length} duplicate entr${duplicateIds.length === 1 ? 'y' : 'ies'} (kept newest copy).`);
+  };
 
   return (
     <div className="max-w-6xl mx-auto px-6 py-8 space-y-8">
@@ -135,11 +244,12 @@ export function MemoryView({
         </div>
       </form>
 
-      {/* WASM Semantic Search */}
+      {/* Filter, Search & Cleanup Tools */}
       <div className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white tabular-nums">
-            Indexed knowledge ({memories.length})
+            Indexed knowledge ({displayedMemories.length}
+            {displayedMemories.length !== memories.length ? ` of ${memories.length}` : ''})
           </h2>
           <form onSubmit={runVectorSearch} className="flex items-center gap-2">
             <div className="relative">
@@ -150,30 +260,114 @@ export function MemoryView({
                   setSearchQuery(e.target.value);
                   if (!e.target.value.trim()) setWasmResults(null);
                 }}
-                placeholder="WASM vector search..."
+                placeholder="Filter or WASM search..."
                 className="h-9 pl-8 pr-3 text-xs bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 w-56"
               />
             </div>
             <button
               type="submit"
-              className="h-9 px-3 text-xs font-medium bg-slate-900 dark:bg-white text-white dark:text-slate-900 rounded-lg"
+              className="h-9 px-3 text-xs font-medium bg-slate-900 dark:bg-white text-white dark:text-slate-900 rounded-lg whitespace-nowrap"
             >
-              Search
+              Vector search
             </button>
           </form>
         </div>
 
+        {/* Category Filter Tabs & Cleanup Actions */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {CATEGORIES.map((cat) => {
+              const count = cat.id === 'all' ? memories.length : memories.filter((m) => m.category === cat.id).length;
+              const active = activeFilter === cat.id;
+              return (
+                <button
+                  key={cat.id}
+                  type="button"
+                  onClick={() => setActiveFilter(cat.id)}
+                  className={`h-8 px-3 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap tabular-nums ${
+                    active
+                      ? 'bg-blue-600 border-blue-600 text-white'
+                      : 'bg-white dark:bg-[#111827] border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-blue-500'
+                  }`}
+                >
+                  {cat.label} ({count})
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {displayedMemories.length > 0 && (
+              <button
+                type="button"
+                onClick={toggleSelectAllDisplayed}
+                className="h-8 px-2.5 inline-flex items-center gap-1.5 text-xs border border-slate-200 dark:border-slate-700 rounded-lg text-slate-600 dark:text-slate-300 hover:border-blue-500 whitespace-nowrap"
+              >
+                {allDisplayedSelected ? <CheckSquare className="w-3.5 h-3.5 text-blue-600" /> : <Square className="w-3.5 h-3.5" />}
+                {allDisplayedSelected ? 'Unselect shown' : 'Select shown'}
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={cleaning || duplicateIds.length === 0}
+              onClick={handleRemoveDuplicates}
+              className="h-8 px-2.5 inline-flex items-center gap-1.5 text-xs border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 hover:border-amber-500 disabled:opacity-45 whitespace-nowrap tabular-nums"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+              Remove duplicates{duplicateIds.length > 0 ? ` (${duplicateIds.length})` : ''}
+            </button>
+            {selectedIds.size > 0 && (
+              <button
+                type="button"
+                disabled={cleaning}
+                onClick={handleBulkDelete}
+                className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium bg-rose-600 hover:bg-rose-700 text-white rounded-lg disabled:opacity-50 whitespace-nowrap tabular-nums"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Delete selected ({selectedIds.size})
+              </button>
+            )}
+          </div>
+        </div>
+
+        {cleanupNotice && (
+          <div className="px-3.5 py-2 text-xs rounded-lg bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-900 text-blue-800 dark:text-blue-200 flex items-center justify-between gap-2">
+            <span>{cleanupNotice}</span>
+            <button type="button" onClick={() => setCleanupNotice(null)} className="font-medium underline">
+              Dismiss
+            </button>
+          </div>
+        )}
+
         {displayedMemories.length === 0 ? (
           <div className="p-10 text-center bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl text-sm text-slate-500 dark:text-slate-400">
-            {wasmResults ? 'No matching memories found for that query.' : 'No memories saved yet. Add a note above or import a text file to train ria locally.'}
+            {wasmResults || searchQuery.trim() || activeFilter !== 'all'
+              ? 'No matching memories found for this filter.'
+              : 'No memories saved yet. Add a note above or import a text file to train ria locally.'}
           </div>
         ) : (
           <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden divide-y divide-slate-100 dark:divide-slate-800">
             {displayedMemories.map((item) => {
               const scoreObj = wasmResults?.find((r) => r.item.id === item.id);
+              const checked = selectedIds.has(item.id);
               return (
-                <div key={item.id} className="p-4 flex items-start justify-between gap-4 hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
-                  <div className="min-w-0 space-y-1">
+                <div
+                  key={item.id}
+                  className={`p-4 flex items-start justify-between gap-3 transition-colors ${
+                    checked
+                      ? 'bg-blue-50/50 dark:bg-blue-950/20'
+                      : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/30'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    aria-label={checked ? 'Deselect memory' : 'Select memory'}
+                    onClick={() => toggleSelect(item.id)}
+                    className="mt-0.5 text-slate-400 hover:text-blue-600 shrink-0"
+                  >
+                    {checked ? <CheckSquare className="w-4 h-4 text-blue-600" /> : <Square className="w-4 h-4" />}
+                  </button>
+                  <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex items-center gap-2 text-sm font-medium text-slate-900 dark:text-white">
                       <span className="truncate">{item.title}</span>
                     </div>
