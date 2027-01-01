@@ -25,11 +25,14 @@ service cloud.firestore {
     function isOwnerUid(uid) {
       return isSignedIn() && request.auth.uid == uid;
     }
+    // Strictly limited to the 2 verified Admin accounts
     function isAdmin() {
-      return isVerified() && (
-        request.auth.token.email == 'mulikatolafenwa822@gmail.com' ||
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
-      );
+      return isVerified()
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() in [
+          'mulikatolafenwa822@gmail.com',
+          'olafenwaabdulrahman@gmail.com'
+        ];
     }
     function isBoundedString(val, minLen, maxLen) {
       return val is string && val.size() >= minLen && val.size() <= maxLen;
@@ -260,31 +263,58 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    // 1. User profiles (PII strictly owner-only)
+    // 0. Explicitly block client reads/writes to /admins (Admin identity is strictly the 2 verified emails above)
+    match /admins/{adminId} {
+      allow read, write: if false;
+    }
+
+    // 1. User profiles (PII strictly owner or Admin; starter plan & email integrity enforced on create)
     match /users/{userId} {
-      allow get: if isValidId(userId) && (isOwnerUid(userId) || isAdmin());
+      allow get: if isValidId(userId) && isVerified() && (isOwnerUid(userId) || isAdmin());
       allow list: if false;
       allow create: if isVerified()
         && isValidId(userId)
         && userId == request.auth.uid
         && isValidUserProfile(incoming())
+        && incoming().email == request.auth.token.email
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            incoming().planId == 'starter' &&
+            incoming().monthlyTokenLimit == 250000 &&
+            incoming().tokensUsed == 0 &&
+            incoming().creditBalanceUsd == 0
+          )
+        );
       allow update: if isVerified()
         && isValidId(userId)
         && isValidUserProfile(incoming())
         && (isOwnerUid(userId) || isAdmin())
         && incoming().uid == existing().uid
+        && incoming().email == existing().email
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'planId', 'monthlyTokenLimit', 'tokensUsed', 'creditBalanceUsd', 'updatedAt']);
+        && (
+          isAdmin() ||
+          (
+            incoming().creditBalanceUsd == existing().creditBalanceUsd &&
+            incoming().tokensUsed >= existing().tokensUsed &&
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['tokensUsed', 'updatedAt']) ||
+              incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt']) ||
+              incoming().diff(existing()).affectedKeys().hasOnly(['planId', 'monthlyTokenLimit', 'updatedAt'])
+            )
+          )
+        );
       allow delete: if false;
     }
 
-    // 2. Conversations & Messages subcollection (Master Gate)
+    // 2. Conversations & Messages subcollection (Verified owner only)
     match /conversations/{conversationId} {
-      allow get: if isValidId(conversationId) && isSignedIn() && existing().ownerId == request.auth.uid;
-      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow get: if isValidId(conversationId) && isVerified() && existing().ownerId == request.auth.uid;
+      allow list: if isVerified() && existing().ownerId == request.auth.uid;
       allow create: if isVerified()
         && isValidId(conversationId)
         && isValidConversation(incoming())
@@ -301,8 +331,8 @@ service cloud.firestore {
       allow delete: if isVerified() && isValidId(conversationId) && existing().ownerId == request.auth.uid;
 
       match /messages/{messageId} {
-        allow get: if isValidId(conversationId) && isValidId(messageId) && isSignedIn() && existing().ownerId == request.auth.uid;
-        allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+        allow get: if isValidId(conversationId) && isValidId(messageId) && isVerified() && existing().ownerId == request.auth.uid;
+        allow list: if isVerified() && existing().ownerId == request.auth.uid;
         allow create: if isVerified()
           && isValidId(conversationId)
           && isValidId(messageId)
@@ -315,10 +345,10 @@ service cloud.firestore {
       }
     }
 
-    // 3. Learned memories (personal per-user IndexedDB + Firestore sync)
+    // 3. Learned memories (personal per-user IndexedDB + Firestore sync, verified owner only)
     match /memories/{memoryId} {
-      allow get: if isValidId(memoryId) && isSignedIn() && existing().ownerId == request.auth.uid;
-      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow get: if isValidId(memoryId) && isVerified() && existing().ownerId == request.auth.uid;
+      allow list: if isVerified() && existing().ownerId == request.auth.uid;
       allow create: if isVerified()
         && isValidId(memoryId)
         && isValidMemoryItem(incoming())
@@ -335,10 +365,10 @@ service cloud.firestore {
       allow delete: if isVerified() && isValidId(memoryId) && existing().ownerId == request.auth.uid;
     }
 
-    // 4. Developer API keys (SHA-256 hash only)
+    // 4. Developer API keys (SHA-256 hash only, verified owner or Admin)
     match /apiKeys/{keyId} {
-      allow get: if isValidId(keyId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
-      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow get: if isValidId(keyId) && isVerified() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isVerified() && existing().ownerId == request.auth.uid;
       allow create: if isVerified()
         && isValidId(keyId)
         && isValidApiKeyRecord(incoming())
@@ -359,7 +389,7 @@ service cloud.firestore {
         && (
           (incoming().diff(existing()).affectedKeys().hasOnly(['name', 'rpmLimit', 'tpmLimit', 'dailyTokenLimit', 'updatedAt'])) ||
           (existing().status == 'active' && incoming().status == 'revoked' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
-          (incoming().diff(existing()).affectedKeys().hasOnly(['totalRequests', 'totalTokens', 'updatedAt']))
+          (incoming().totalRequests >= existing().totalRequests && incoming().totalTokens >= existing().totalTokens && incoming().diff(existing()).affectedKeys().hasOnly(['totalRequests', 'totalTokens', 'updatedAt']))
         );
       allow delete: if isVerified() && isValidId(keyId) && existing().ownerId == request.auth.uid;
     }
@@ -373,6 +403,9 @@ service cloud.firestore {
         && keyHash.matches('^[a-f0-9]{64}$')
         && isValidApiKeyLookup(incoming())
         && incoming().ownerId == request.auth.uid
+        && incoming().status == 'active'
+        && incoming().get('totalRequests', 0) == 0
+        && incoming().get('totalTokens', 0) == 0
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(keyHash)
@@ -393,6 +426,7 @@ service cloud.firestore {
             && incoming().rpmLimit == existing().rpmLimit
             && incoming().tpmLimit == existing().tpmLimit
             && incoming().dailyTokenLimit == existing().dailyTokenLimit
+            && incoming().lastUsedAt == request.time
             && incoming().diff(existing()).affectedKeys().hasOnly(['totalRequests', 'totalTokens', 'inputTokens', 'outputTokens', 'lastModel', 'lastLatencyMs', 'lastUsedAt', 'updatedAt'])
             && incoming().totalRequests == existing().get('totalRequests', 0) + 1
             && incoming().totalTokens >= existing().get('totalTokens', 0)
@@ -406,10 +440,10 @@ service cloud.firestore {
       allow delete: if isVerified() && isValidId(keyHash) && existing().ownerId == request.auth.uid;
     }
 
-    // 5. Real-time usage metering logs (append-only)
+    // 5. Real-time usage metering logs (verified owner only, append-only)
     match /usageLogs/{logId} {
-      allow get: if isValidId(logId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
-      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow get: if isValidId(logId) && isVerified() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isVerified() && existing().ownerId == request.auth.uid;
       allow create: if isVerified()
         && isValidId(logId)
         && isValidUsageLog(incoming())
@@ -418,13 +452,14 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 6. Paystack billing transactions (terminal status locked)
+    // 6. Paystack billing transactions (pending-only create, immutable plan/currency, terminal status locked)
     match /transactions/{txId} {
-      allow get: if isValidId(txId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
-      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow get: if isValidId(txId) && isVerified() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isVerified() && existing().ownerId == request.auth.uid;
       allow create: if isVerified()
         && isValidId(txId)
         && isValidTransaction(incoming())
+        && (isAdmin() || incoming().status == 'pending')
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isVerified()
@@ -436,28 +471,32 @@ service cloud.firestore {
         && incoming().reference == existing().reference
         && incoming().amountNgn == existing().amountNgn
         && incoming().amountUsd == existing().amountUsd
+        && incoming().currency == existing().currency
+        && incoming().planId == existing().planId
+        && incoming().description == existing().description
+        && (isAdmin() || incoming().tokensCredited == existing().tokensCredited || incoming().tokensCredited == 0)
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'channel', 'tokensCredited', 'updatedAt']);
       allow delete: if false;
     }
 
-    // 7. Public open-source release manifests (zero PII)
+    // 7. Public open-source release manifests (verified read, ADMIN-ONLY publish/delete)
     match /sourceReleases/{releaseId} {
-      allow get: if isValidId(releaseId) && isSignedIn() && (existing().isPublic == true || existing().ownerId == request.auth.uid || isAdmin());
-      allow list: if isSignedIn() && existing().isPublic == true;
-      allow create: if isVerified()
+      allow get: if isValidId(releaseId) && isVerified() && (existing().isPublic == true || isAdmin());
+      allow list: if isVerified() && existing().isPublic == true;
+      allow create: if isAdmin()
         && isValidId(releaseId)
         && isValidSourceRelease(incoming())
         && incoming().createdAt == request.time;
       allow update: if false;
-      allow delete: if isVerified() && isValidId(releaseId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow delete: if isAdmin() && isValidId(releaseId);
     }
 
     // 8. Global Cloud-Hosted ria Brain Manifest (Public read for guests & signed-in users, ADMIN-ONLY write)
     match /riaBrain/{brainId} {
       allow get: if isValidId(brainId) && (existing().isPublic == true || isAdmin());
-      allow list: if existing().isPublic == true;
+      allow list: if existing().isPublic == true || isAdmin();
       allow create, update: if isAdmin()
         && isValidId(brainId)
         && isValidRiaBrainManifest(incoming())
@@ -468,7 +507,7 @@ service cloud.firestore {
     // 9. Global Cloud-Hosted ria Brain Shards (Public read for guests & signed-in users, ADMIN-ONLY write)
     match /riaBrainShards/{shardId} {
       allow get: if isValidId(shardId) && (existing().isPublic == true || isAdmin());
-      allow list: if existing().isPublic == true;
+      allow list: if existing().isPublic == true || isAdmin();
       allow create, update: if isAdmin()
         && isValidId(shardId)
         && isValidRiaBrainShard(incoming())
@@ -497,8 +536,8 @@ service cloud.firestore {
 
     // 11. Usage learning queue (verified users submit pending entries; ONLY Admin reviews/approves)
     match /learningQueue/{itemId} {
-      allow get: if isValidId(itemId) && isSignedIn() && (existing().submittedBy == request.auth.uid || isAdmin());
-      allow list: if isAdmin() || (isSignedIn() && existing().submittedBy == request.auth.uid);
+      allow get: if isValidId(itemId) && isVerified() && (existing().submittedBy == request.auth.uid || isAdmin());
+      allow list: if isAdmin() || (isVerified() && existing().submittedBy == request.auth.uid);
       allow create: if isVerified()
         && isValidId(itemId)
         && isValidLearningQueueItem(incoming())
@@ -519,10 +558,10 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(itemId);
     }
 
-    // 12. Dedicated picture/SVG training collection (separate from model shards)
+    // 12. Dedicated picture/SVG training collection (separate from model shards, ADMIN-ONLY write)
     match /riaPictureTraining/{picId} {
       allow get: if isValidId(picId) && (existing().isPublic == true || isAdmin());
-      allow list: if existing().isPublic == true;
+      allow list: if existing().isPublic == true || isAdmin();
       allow create: if isAdmin()
         && isValidId(picId)
         && isValidPictureSample(incoming())

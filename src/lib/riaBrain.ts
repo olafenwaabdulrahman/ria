@@ -25,7 +25,18 @@ import type {
   ThinkingLevel,
 } from './types';
 
-export const ADMIN_EMAIL = 'mulikatolafenwa822@gmail.com';
+export const ADMIN_EMAILS = [
+  'mulikatolafenwa822@gmail.com',
+  'olafenwaabdulrahman@gmail.com',
+] as const;
+export const ADMIN_EMAIL = ADMIN_EMAILS[0];
+
+export function isAdminEmail(email?: string | null): boolean {
+  if (!email) return false;
+  const normalized = email.trim().toLowerCase();
+  return (ADMIN_EMAILS as readonly string[]).includes(normalized);
+}
+
 export const INPUT_DIM = 128;
 export const HIDDEN_DIM = 48;
 

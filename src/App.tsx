@@ -57,10 +57,10 @@ import {
 import { idbStore } from './lib/indexedDb';
 import { estimateTokenCount } from './lib/plans';
 import {
-  ADMIN_EMAIL,
   STARTER_TRAINING_CORPUS,
   absorbUsageIntoLocalBrain,
   compactRiaBrain,
+  isAdminEmail,
   reassembleBrainFromShards,
   serializeBrainToShards,
   trainRiaBrain,
@@ -179,11 +179,7 @@ function WorkspaceApp() {
 
   const isCurrentUserAdmin = (): boolean => {
     const activeUser = auth.currentUser;
-    return Boolean(
-      activeUser &&
-      activeUser.emailVerified &&
-      (activeUser.email || '').toLowerCase() === ADMIN_EMAIL.toLowerCase()
-    );
+    return Boolean(activeUser && activeUser.emailVerified && isAdminEmail(activeUser.email));
   };
   const [offlineGuest, setOfflineGuest] = useState(false);
   const [showAuthModal, setShowAuthModal] = useState(false);
@@ -229,7 +225,7 @@ function WorkspaceApp() {
   const loadedBrainsRef = useRef<Map<string, RiaBrainWeights>>(new Map());
   const loadedPicturesRef = useRef<Map<string, RiaPictureSample[]>>(new Map());
   const guestMessagesRef = useRef<Map<string, MessageItem[]>>(new Map());
-  const isAdmin = Boolean(user?.emailVerified && user.email === ADMIN_EMAIL);
+  const isAdmin = Boolean(user?.emailVerified && isAdminEmail(user.email));
 
   // Theme class sync
   useEffect(() => {
@@ -796,7 +792,7 @@ function WorkspaceApp() {
       await hydratePublicCloudBrain();
 
       // Hydrate Admin-only corpus & usage learning queue
-      const signedIsAdmin = Boolean(signedUser.emailVerified && signedUser.email === ADMIN_EMAIL);
+      const signedIsAdmin = Boolean(signedUser.emailVerified && isAdminEmail(signedUser.email));
       if (signedIsAdmin) {
         try {
           const [sampleSnap, queueSnap] = await Promise.all([
@@ -2527,7 +2523,8 @@ function WorkspaceApp() {
           {user && !user.emailVerified && (
             <div className="px-4 md:px-6 py-2.5 border-b border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-300">
               <span>
-                Verify <strong>{user.email}</strong> via the link we emailed you to unlock cloud sync, API keys, and Admin access.
+                Verify <strong>{user.email}</strong> via the link we emailed you to unlock cloud sync and API keys
+                {isAdminEmail(user.email) ? ' (and Admin access)' : ''}.
                 {verifyNotice ? ` · ${verifyNotice}` : ''}
               </span>
               <div className="flex items-center gap-2 shrink-0">

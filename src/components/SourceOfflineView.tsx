@@ -591,12 +591,13 @@ class _RiaScreenState extends State<RiaScreen> {
           </div>
           <button
             type="button"
-            disabled={!isSignedIn || publishing}
+            disabled={!isAdmin || publishing}
             onClick={handlePublish}
+            title={isAdmin ? 'Publish release manifest' : 'Admin only'}
             className="h-9 px-4 inline-flex items-center gap-1.5 text-xs font-medium bg-slate-900 dark:bg-white text-white dark:text-slate-900 rounded-lg disabled:opacity-50"
           >
             <CloudUpload className="w-3.5 h-3.5" />
-            {publishing ? 'Publishing...' : 'Publish release'}
+            {publishing ? 'Publishing...' : isAdmin ? 'Publish release' : 'Admin only'}
           </button>
         </div>
         <div className="grid grid-cols-1 md:grid-cols-4 gap-3">

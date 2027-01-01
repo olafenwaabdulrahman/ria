@@ -21,7 +21,10 @@ import {
 } from './src/lib/riaThinking.ts';
 import { consolidateBrainSnapshot, type PendingBridgeInsight } from './src/lib/riaConsolidation.ts';
 
-const ADMIN_EMAIL = 'mulikatolafenwa822@gmail.com';
+const ADMIN_EMAILS = new Set([
+  'mulikatolafenwa822@gmail.com',
+  'olafenwaabdulrahman@gmail.com',
+]);
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
@@ -349,7 +352,7 @@ async function verifyFirebaseIdToken(req: Request): Promise<VerifiedFirebaseUser
 }
 
 function isAdminUser(user: VerifiedFirebaseUser | null): boolean {
-  return Boolean(user && user.email === ADMIN_EMAIL && user.emailVerified);
+  return Boolean(user && user.emailVerified && ADMIN_EMAILS.has(user.email.toLowerCase()));
 }
 
 async function requireVerifiedUser(req: Request, res: Response): Promise<VerifiedFirebaseUser | null> {
