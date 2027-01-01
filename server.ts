@@ -2609,6 +2609,8 @@ async function startServer() {
 
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`ria server running on http://0.0.0.0:${PORT} (${IS_PROD ? 'production' : 'development'})`);
+    void ensureServerBrain().catch(() => {});
+    void ensureServerPictures().catch(() => {});
   });
 
   // Graceful shutdown for zero-downtime Render / Cloud Run deploys

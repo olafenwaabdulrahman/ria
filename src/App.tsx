@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   collection,
@@ -32,13 +32,15 @@ import {
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { SignedOutScreen } from './components/SignedOutScreen';
 import { AuthForm } from './components/AuthForm';
-import { ChatView } from './components/ChatView';
-import { BrainStudioView } from './components/BrainStudioView';
-import { MemoryView } from './components/MemoryView';
-import { IntegrationsView } from './components/IntegrationsView';
-import { DevelopersView } from './components/DevelopersView';
-import { BillingView } from './components/BillingView';
-import { SourceOfflineView } from './components/SourceOfflineView';
+
+const ChatView = lazy(() => import('./components/ChatView').then((m) => ({ default: m.ChatView })));
+const BrainStudioView = lazy(() => import('./components/BrainStudioView').then((m) => ({ default: m.BrainStudioView })));
+const MemoryView = lazy(() => import('./components/MemoryView').then((m) => ({ default: m.MemoryView })));
+const IntegrationsView = lazy(() => import('./components/IntegrationsView').then((m) => ({ default: m.IntegrationsView })));
+const DevelopersView = lazy(() => import('./components/DevelopersView').then((m) => ({ default: m.DevelopersView })));
+const BillingView = lazy(() => import('./components/BillingView').then((m) => ({ default: m.BillingView })));
+const SourceOfflineView = lazy(() => import('./components/SourceOfflineView').then((m) => ({ default: m.SourceOfflineView })));
+
 import {
   OperationType,
   auth,
@@ -54,7 +56,6 @@ import {
 } from './lib/firebase';
 import { idbStore } from './lib/indexedDb';
 import { estimateTokenCount } from './lib/plans';
-import { getOpenSourceManifest } from './lib/sourceExporter';
 import {
   ADMIN_EMAIL,
   STARTER_TRAINING_CORPUS,
@@ -523,7 +524,17 @@ function WorkspaceApp() {
 
   // Firebase auth observer & Firestore hydration
   useEffect(() => {
+    let authSettled = false;
+    const authFallbackTimer = window.setTimeout(() => {
+      if (!authSettled) {
+        setAuthReady(true);
+        hydratePublicCloudBrain().catch(() => {});
+      }
+    }, 2500);
+
     const unsub = onAuthStateChanged(auth, async (signedUser) => {
+      authSettled = true;
+      window.clearTimeout(authFallbackTimer);
       setUser(signedUser);
       setAuthReady(true);
       if (!signedUser) {
@@ -857,7 +868,10 @@ function WorkspaceApp() {
         }
       }
     });
-    return unsub;
+    return () => {
+      window.clearTimeout(authFallbackTimer);
+      unsub();
+    };
   }, [authTick]);
 
   const handleOpenSignIn = (modeChoice: 'signin' | 'signup' = 'signin') => {
@@ -1350,6 +1364,25 @@ function WorkspaceApp() {
       };
     };
 
+    if (data.configured && data.access_code && activePubKey && !w.PaystackPop?.setup) {
+      await new Promise<void>((resolve) => {
+        const existing = document.querySelector('script[src="https://js.paystack.co/v1/inline.js"]') as HTMLScriptElement | null;
+        if (existing) {
+          existing.addEventListener('load', () => resolve(), { once: true });
+          existing.addEventListener('error', () => resolve(), { once: true });
+          window.setTimeout(resolve, 4500);
+          return;
+        }
+        const script = document.createElement('script');
+        script.src = 'https://js.paystack.co/v1/inline.js';
+        script.async = true;
+        script.onload = () => resolve();
+        script.onerror = () => resolve();
+        window.setTimeout(resolve, 4500);
+        document.head.appendChild(script);
+      });
+    }
+
     if (data.configured && data.access_code && activePubKey && w.PaystackPop?.setup) {
       return await new Promise<{ authorizationUrl?: string; message?: string }>((resolve) => {
         try {
@@ -1451,6 +1484,7 @@ function WorkspaceApp() {
   const handlePublishRelease = async (notes: string, version: string) => {
     if (!user) return;
     const id = generateSafeId('rel');
+    const { getOpenSourceManifest } = await import('./lib/sourceExporter');
     const filesCount = getOpenSourceManifest().length;
     await setDoc(doc(db, 'sourceReleases', id), {
       ownerId: user.uid,
@@ -2516,147 +2550,149 @@ function WorkspaceApp() {
             </div>
           )}
 
-          {activeView === 'chat' && (
-            <ChatView
-              conversations={conversations}
-              activeConversationId={activeConversationId}
-              messages={messages}
-              memories={memories}
-              mode={mode}
-              brainManifest={brainManifest}
-              pictureSamples={pictureSamples}
-              downloadedModels={downloadedModels}
-              selectedModelKey={selectedModelKey}
-              onSelectModelKey={setSelectedModelKey}
-              onLoadLocalModel={handleLoadLocalModel}
-              onLoadLocalPictures={handleLoadLocalPictures}
-              onGoToDownloads={() => setActiveView('source')}
-              isGuest={!user}
-              onSignIn={() => handleOpenSignIn('signin')}
-              onLogout={user ? signOutUser : () => setOfflineGuest(false)}
-              onModeChange={setMode}
-              onSelectConversation={setActiveConversationId}
-              onNewConversation={() => {
-                setActiveConversationId(null);
-                setMessages([]);
-              }}
-              onDeleteConversation={handleDeleteConversation}
-              onAppendMessages={handleAppendMessages}
-              onSaveMemoryFromChat={async (title, content) => {
-                await handleAddMemory({ title, content, category: 'fact', sourceType: 'chat' });
-              }}
-              onSaveGeneratedFile={handleSaveGeneratedFile}
-              onSuggestTraining={handleSuggestTraining}
-              onLearnLocally={handleLearnLocally}
-              onRecordUsage={handleRecordUsage}
-            />
-          )}
+          <Suspense fallback={<div className="p-8 text-center text-sm text-slate-500 dark:text-slate-400">Loading view...</div>}>
+            {activeView === 'chat' && (
+              <ChatView
+                conversations={conversations}
+                activeConversationId={activeConversationId}
+                messages={messages}
+                memories={memories}
+                mode={mode}
+                brainManifest={brainManifest}
+                pictureSamples={pictureSamples}
+                downloadedModels={downloadedModels}
+                selectedModelKey={selectedModelKey}
+                onSelectModelKey={setSelectedModelKey}
+                onLoadLocalModel={handleLoadLocalModel}
+                onLoadLocalPictures={handleLoadLocalPictures}
+                onGoToDownloads={() => setActiveView('source')}
+                isGuest={!user}
+                onSignIn={() => handleOpenSignIn('signin')}
+                onLogout={user ? signOutUser : () => setOfflineGuest(false)}
+                onModeChange={setMode}
+                onSelectConversation={setActiveConversationId}
+                onNewConversation={() => {
+                  setActiveConversationId(null);
+                  setMessages([]);
+                }}
+                onDeleteConversation={handleDeleteConversation}
+                onAppendMessages={handleAppendMessages}
+                onSaveMemoryFromChat={async (title, content) => {
+                  await handleAddMemory({ title, content, category: 'fact', sourceType: 'chat' });
+                }}
+                onSaveGeneratedFile={handleSaveGeneratedFile}
+                onSuggestTraining={handleSuggestTraining}
+                onLearnLocally={handleLearnLocally}
+                onRecordUsage={handleRecordUsage}
+              />
+            )}
 
-          {activeView === 'brain' && (
-            <BrainStudioView
-              isAdmin={isAdmin}
-              isSignedIn={Boolean(user)}
-              brain={brain}
-              manifest={brainManifest}
-              availableModels={availableModels}
-              onToggleOfflineModel={handleToggleOfflineModel}
-              trainingSamples={trainingSamples}
-              pictureSamples={pictureSamples}
-              learningQueue={learningQueue}
-              onAddTrainingSample={handleAddTrainingSample}
-              onUpdateTrainingSample={handleUpdateTrainingSample}
-              onDeleteTrainingSample={handleDeleteTrainingSample}
-              onAddPictureSample={handleAddPictureSample}
-              onUpdatePictureSample={handleUpdatePictureSample}
-              onDeletePictureSample={handleDeletePictureSample}
-              onLoadStarterCorpus={handleLoadStarterCorpus}
-              onTrainAndDeploy={handleTrainAndDeploy}
-              onSaveStorageSettings={handleSaveStorageSettings}
-              onReviewQueueItem={handleReviewQueueItem}
-              consolidationStatus={consolidationStatus}
-              serverMemory={serverMemory}
-              onRefreshBrainStatus={handleRefreshBrainStatus}
-              onRunConsolidation={handleRunConsolidation}
-              onOptimizeMemory={handleOptimizeBrainMemory}
-              onDecideInsight={handleDecideInsight}
-              pendingWebHits={pendingWebHits}
-              onDecideWebHit={handleDecideWebHit}
-              customDictionary={customDictionary}
-              synonyms={synonyms}
-              onSaveCustomDictionary={handleSaveCustomDictionary}
-            />
-          )}
+            {activeView === 'brain' && (
+              <BrainStudioView
+                isAdmin={isAdmin}
+                isSignedIn={Boolean(user)}
+                brain={brain}
+                manifest={brainManifest}
+                availableModels={availableModels}
+                onToggleOfflineModel={handleToggleOfflineModel}
+                trainingSamples={trainingSamples}
+                pictureSamples={pictureSamples}
+                learningQueue={learningQueue}
+                onAddTrainingSample={handleAddTrainingSample}
+                onUpdateTrainingSample={handleUpdateTrainingSample}
+                onDeleteTrainingSample={handleDeleteTrainingSample}
+                onAddPictureSample={handleAddPictureSample}
+                onUpdatePictureSample={handleUpdatePictureSample}
+                onDeletePictureSample={handleDeletePictureSample}
+                onLoadStarterCorpus={handleLoadStarterCorpus}
+                onTrainAndDeploy={handleTrainAndDeploy}
+                onSaveStorageSettings={handleSaveStorageSettings}
+                onReviewQueueItem={handleReviewQueueItem}
+                consolidationStatus={consolidationStatus}
+                serverMemory={serverMemory}
+                onRefreshBrainStatus={handleRefreshBrainStatus}
+                onRunConsolidation={handleRunConsolidation}
+                onOptimizeMemory={handleOptimizeBrainMemory}
+                onDecideInsight={handleDecideInsight}
+                pendingWebHits={pendingWebHits}
+                onDecideWebHit={handleDecideWebHit}
+                customDictionary={customDictionary}
+                synonyms={synonyms}
+                onSaveCustomDictionary={handleSaveCustomDictionary}
+              />
+            )}
 
-          {activeView === 'memory' && (
-            <MemoryView
-              memories={memories}
-              files={files}
-              onAddMemory={handleAddMemory}
-              onDeleteMemory={handleDeleteMemory}
-              onBulkDeleteMemories={handleBulkDeleteMemories}
-              onDeleteFile={handleDeleteFile}
-            />
-          )}
+            {activeView === 'memory' && (
+              <MemoryView
+                memories={memories}
+                files={files}
+                onAddMemory={handleAddMemory}
+                onDeleteMemory={handleDeleteMemory}
+                onBulkDeleteMemories={handleBulkDeleteMemories}
+                onDeleteFile={handleDeleteFile}
+              />
+            )}
 
-          {activeView === 'integrations' && (
-            <IntegrationsView onImportMemory={handleAddMemory} />
-          )}
+            {activeView === 'integrations' && (
+              <IntegrationsView onImportMemory={handleAddMemory} />
+            )}
 
-          {activeView === 'developers' && (
-            <DevelopersView
-              apiKeys={apiKeys}
-              usageLogs={usageLogs}
-              isSignedIn={Boolean(user)}
-              onCreateKey={handleCreateApiKey}
-              onUpdateKeyLimits={handleUpdateKeyLimits}
-              onRevokeKey={handleRevokeKey}
-              onRecordSandboxUsage={async (entry) => {
-                await handleRecordUsage({
-                  source: 'sandbox',
-                  keyPrefix: entry.keyPrefix,
-                  model: entry.model,
-                  inputTokens: entry.inputTokens,
-                  outputTokens: entry.outputTokens,
-                  thinkingTokens: 0,
-                  totalTokens: entry.totalTokens,
-                  costUsd: entry.costUsd,
-                  latencyMs: entry.latencyMs,
-                  status: entry.status,
-                });
-              }}
-            />
-          )}
+            {activeView === 'developers' && (
+              <DevelopersView
+                apiKeys={apiKeys}
+                usageLogs={usageLogs}
+                isSignedIn={Boolean(user)}
+                onCreateKey={handleCreateApiKey}
+                onUpdateKeyLimits={handleUpdateKeyLimits}
+                onRevokeKey={handleRevokeKey}
+                onRecordSandboxUsage={async (entry) => {
+                  await handleRecordUsage({
+                    source: 'sandbox',
+                    keyPrefix: entry.keyPrefix,
+                    model: entry.model,
+                    inputTokens: entry.inputTokens,
+                    outputTokens: entry.outputTokens,
+                    thinkingTokens: 0,
+                    totalTokens: entry.totalTokens,
+                    costUsd: entry.costUsd,
+                    latencyMs: entry.latencyMs,
+                    status: entry.status,
+                  });
+                }}
+              />
+            )}
 
-          {activeView === 'billing' && (
-            <BillingView
-              profile={profile}
-              usageLogs={usageLogs}
-              transactions={transactions}
-              paystackConfigured={paystackConfigured}
-              isSignedIn={Boolean(user)}
-              onStartPaystackCheckout={handleStartPaystackCheckout}
-              onVerifyTransaction={handleVerifyTransaction}
-            />
-          )}
+            {activeView === 'billing' && (
+              <BillingView
+                profile={profile}
+                usageLogs={usageLogs}
+                transactions={transactions}
+                paystackConfigured={paystackConfigured}
+                isSignedIn={Boolean(user)}
+                onStartPaystackCheckout={handleStartPaystackCheckout}
+                onVerifyTransaction={handleVerifyTransaction}
+              />
+            )}
 
-          {activeView === 'source' && (
-            <SourceOfflineView
-              releases={releases}
-              isSignedIn={Boolean(user)}
-              isAdmin={isAdmin}
-              latestCloudVersion={brainManifest?.version ?? null}
-              availableModels={availableModels}
-              downloadedModels={downloadedModels}
-              cloudPictureCount={pictureSamples.length}
-              activeLocalVersion={selectedModelKey.startsWith('local:') ? selectedModelKey.slice(6) : null}
-              activeBrain={brain}
-              onLoadLocalModel={handleLoadLocalModel}
-              onDownloadModel={handleDownloadModel}
-              onDeleteDownloadedModel={handleDeleteDownloadedModel}
-              onSelectModelForChat={handleSelectModelForChat}
-              onPublishRelease={handlePublishRelease}
-            />
-          )}
+            {activeView === 'source' && (
+              <SourceOfflineView
+                releases={releases}
+                isSignedIn={Boolean(user)}
+                isAdmin={isAdmin}
+                latestCloudVersion={brainManifest?.version ?? null}
+                availableModels={availableModels}
+                downloadedModels={downloadedModels}
+                cloudPictureCount={pictureSamples.length}
+                activeLocalVersion={selectedModelKey.startsWith('local:') ? selectedModelKey.slice(6) : null}
+                activeBrain={brain}
+                onLoadLocalModel={handleLoadLocalModel}
+                onDownloadModel={handleDownloadModel}
+                onDeleteDownloadedModel={handleDeleteDownloadedModel}
+                onSelectModelForChat={handleSelectModelForChat}
+                onPublishRelease={handlePublishRelease}
+              />
+            )}
+          </Suspense>
         </main>
       </div>
 
