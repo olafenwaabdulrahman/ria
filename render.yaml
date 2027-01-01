@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: ria
+    runtime: node
+    plan: free
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: node server.js
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: FIREBASE_PROJECT_ID
+        value: gen-lang-client-0543446963
+      - key: FIREBASE_DATABASE_ID
+        value: ai-studio-78d70e61-5b49-4c50-9997-f8fd5dbf4409
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: PAYSTACK_SECRET_KEY
+        sync: false
+      - key: RIA_API_KEYS
+        sync: false

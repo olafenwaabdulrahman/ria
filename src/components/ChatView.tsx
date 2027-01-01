@@ -14,6 +14,7 @@ import {
   Loader2,
   MessageSquare,
   Mic,
+  MicOff,
   Paperclip,
   Plus,
   Send,
@@ -48,6 +49,55 @@ import { estimateTokenCount } from '../lib/plans';
 import { triggerDownload } from '../lib/sourceExporter';
 import { generateSafeId } from '../lib/firebase';
 import { analyzeImageInBrowser } from '../lib/riaMultimodal';
+
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  0: SpeechRecognitionAlternativeLike;
+}
+
+interface SpeechRecognitionEventLike extends Event {
+  resultIndex: number;
+  results: ArrayLike<SpeechRecognitionResultLike>;
+}
+
+interface SpeechRecognitionErrorEventLike extends Event {
+  error: string;
+}
+
+interface SpeechRecognitionLike {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+}
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
+
+function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  return w.SpeechRecognition || w.webkitSpeechRecognition || null;
+}
+
+function joinTranscript(base: string, addition: string): string {
+  const b = base.trimEnd();
+  const a = addition.trim();
+  if (!b) return a;
+  if (!a) return b;
+  return `${b} ${a}`;
+}
 
 interface ChatViewProps {
   conversations: ConversationMeta[];
@@ -288,10 +338,41 @@ export function ChatView({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const dictationBaseRef = useRef('');
+  const dictationFinalRef = useRef('');
   const audioChunksRef = useRef<Blob[]>([]);
   const audioElRef = useRef<HTMLAudioElement | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const queuedUnknownRef = useRef<Set<string>>(new Set());
+
+  const stopDictation = (discardPendingEvents = false) => {
+    const rec = recognitionRef.current;
+    if (rec) {
+      if (discardPendingEvents) {
+        rec.onresult = null;
+        rec.onerror = null;
+        rec.onend = null;
+      }
+      try {
+        if (discardPendingEvents) rec.abort();
+        else rec.stop();
+      } catch {
+        // Ignore already-stopped recognition instances
+      }
+      recognitionRef.current = null;
+    }
+    dictationBaseRef.current = '';
+    dictationFinalRef.current = '';
+    setIsRecording(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      stopDictation(true);
+      mediaRecorderRef.current?.stop();
+    };
+  }, []);
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -348,11 +429,80 @@ export function ChatView({
 
   const toggleRecording = async () => {
     if (isRecording) {
-      mediaRecorderRef.current?.stop();
-      setIsRecording(false);
+      if (recognitionRef.current) {
+        stopDictation(false);
+      } else {
+        mediaRecorderRef.current?.stop();
+        setIsRecording(false);
+      }
       return;
     }
     setNotice(null);
+
+    // Prefer native browser Web Speech API for instant real-time voice-to-text dictation
+    const SpeechRecognition = getSpeechRecognitionCtor();
+    if (SpeechRecognition) {
+      try {
+        const recognition = new SpeechRecognition();
+        recognition.continuous = true;
+        recognition.interimResults = true;
+        recognition.lang = navigator.language || 'en-US';
+        dictationBaseRef.current = input;
+        dictationFinalRef.current = '';
+
+        recognition.onresult = (event: SpeechRecognitionEventLike) => {
+          let finalChunk = '';
+          let interimChunk = '';
+          for (let i = event.resultIndex; i < event.results.length; i++) {
+            const result = event.results[i];
+            const transcript = result[0]?.transcript || '';
+            if (result.isFinal) {
+              finalChunk += `${transcript} `;
+            } else {
+              interimChunk += transcript;
+            }
+          }
+          if (finalChunk) {
+            dictationFinalRef.current = joinTranscript(dictationFinalRef.current, finalChunk);
+          }
+          const combined = joinTranscript(dictationFinalRef.current, interimChunk);
+          setInput(joinTranscript(dictationBaseRef.current, combined));
+        };
+
+        recognition.onerror = (event: SpeechRecognitionErrorEventLike) => {
+          if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+            setNotice('Microphone permission was denied. Allow mic access in your browser to dictate.');
+          } else if (event.error === 'audio-capture') {
+            setNotice('No microphone was detected on this device.');
+          } else if (event.error === 'network') {
+            setNotice('Voice dictation hit a network error. Check your connection or type your message.');
+          } else if (event.error !== 'no-speech' && event.error !== 'aborted') {
+            setNotice(`Voice dictation stopped (${event.error}).`);
+          }
+          if (event.error !== 'no-speech') {
+            stopDictation(true);
+          }
+        };
+
+        recognition.onend = () => {
+          if (recognitionRef.current === recognition) {
+            recognitionRef.current = null;
+            dictationBaseRef.current = '';
+            dictationFinalRef.current = '';
+            setIsRecording(false);
+          }
+        };
+
+        recognitionRef.current = recognition;
+        setIsRecording(true);
+        recognition.start();
+        return;
+      } catch {
+        stopDictation(true);
+        // Fall through to MediaRecorder fallback below
+      }
+    }
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const recorder = new MediaRecorder(stream);
@@ -646,6 +796,9 @@ export function ChatView({
     const trimmed = input.trim();
     if ((!trimmed && attachments.length === 0) || isSending) return;
 
+    if (recognitionRef.current) {
+      stopDictation(true);
+    }
     setNotice(null);
     setIsSending(true);
     const convId = activeConversationId || generateSafeId('conv');
@@ -1587,11 +1740,13 @@ export function ChatView({
                   }
                 }}
                 placeholder={
-                  isTranscribing
-                    ? 'Transcribing voice recording...'
-                    : mode === 'local'
-                      ? 'Ask ria offline (WASM + IndexedDB)...'
-                      : 'Message ria, ask to create files, or describe a visual...'
+                  isRecording
+                    ? 'Listening — speak now...'
+                    : isTranscribing
+                      ? 'Transcribing voice recording...'
+                      : mode === 'local'
+                        ? 'Ask ria offline (WASM + IndexedDB)...'
+                        : 'Message ria, ask to create files, or describe a visual...'
                 }
                 className="w-full resize-none bg-transparent px-2 py-1 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
               />
@@ -1618,15 +1773,22 @@ export function ChatView({
                     type="button"
                     onClick={toggleRecording}
                     disabled={isTranscribing}
+                    aria-pressed={isRecording}
                     className={`h-8 px-2.5 flex items-center gap-1.5 text-xs rounded-md transition-colors whitespace-nowrap ${
                       isRecording
                         ? 'bg-rose-600 text-white'
                         : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
                     }`}
-                    title={isRecording ? 'Stop recording' : 'Record voice'}
+                    title={isRecording ? 'Stop dictation' : 'Voice dictation (Speech-to-Text)'}
                   >
-                    <Mic className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">{isRecording ? 'Stop' : isTranscribing ? 'Transcribing' : 'Voice'}</span>
+                    {isRecording ? (
+                      <MicOff className="w-3.5 h-3.5 animate-pulse" />
+                    ) : (
+                      <Mic className="w-3.5 h-3.5" />
+                    )}
+                    <span className="hidden sm:inline">
+                      {isRecording ? 'Listening' : isTranscribing ? 'Transcribing' : 'Voice'}
+                    </span>
                   </button>
                   <button
                     type="button"

@@ -1,11 +1,10 @@
 import 'dotenv/config';
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
 import { GoogleGenAI } from '@google/genai';
 import { z } from 'zod';
-import { createServer as createViteServer } from 'vite';
 import {
   buildContextualQuery,
   resolveMultiTurnResponse,
@@ -22,23 +21,53 @@ import {
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
+
+app.use((_req: Request, res: Response, next: NextFunction) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), geolocation=(), microphone=(self)');
+  next();
+});
 
 app.use(express.json({ limit: '20mb' }));
 
-// Shared Gemini SDK clients (server-side only)
+// Lazy server-side Gemini SDK clients (avoids boot failures & idle RAM when GEMINI_API_KEY is unset)
 const getApiKey = () => process.env.GEMINI_API_KEY || '';
+let cachedAiClient: { key: string; client: GoogleGenAI } | null = null;
+let cachedAudioClient: { key: string; client: GoogleGenAI } | null = null;
 
-const ai = new GoogleGenAI({
-  apiKey: getApiKey(),
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-});
+function getAiClient(): GoogleGenAI {
+  const key = getApiKey();
+  if (!cachedAiClient || cachedAiClient.key !== key) {
+    cachedAiClient = {
+      key,
+      client: new GoogleGenAI({
+        apiKey: key,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      }),
+    };
+  }
+  return cachedAiClient.client;
+}
 
-// Dedicated v1beta client for audio transcription & TTS models
-const audioAi = new GoogleGenAI({
-  apiKey: getApiKey(),
-  apiVersion: 'v1beta',
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-});
+function getAudioAiClient(): GoogleGenAI {
+  const key = getApiKey();
+  if (!cachedAudioClient || cachedAudioClient.key !== key) {
+    cachedAudioClient = {
+      key,
+      client: new GoogleGenAI({
+        apiKey: key,
+        apiVersion: 'v1beta',
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      }),
+    };
+  }
+  return cachedAudioClient.client;
+}
 
 // Pricing rates (USD per 1M tokens)
 const PRICING: Record<string, { input: number; output: number; thinking: number }> = {
@@ -59,7 +88,7 @@ function estimateTokens(str: string): number {
   return str ? Math.max(1, Math.ceil(str.length / 4)) : 0;
 }
 
-// In-memory rate-limit & registered developer key registry (hashed keys only)
+// In-memory rate-limit & registered developer key registry (hashed keys only, bounded for 512MB RAM)
 interface RegisteredKey {
   keyHash: string;
   keyPrefix: string;
@@ -70,10 +99,42 @@ interface RegisteredKey {
   status: 'active' | 'revoked';
   requestTimestamps: number[];
   tokenBuckets: Array<{ ts: number; tokens: number }>;
+  cachedAt: number;
 }
 
+const MAX_KEY_CACHE = 10_000;
+const KEY_CACHE_TTL_MS = 60_000;
+const NEG_KEY_CACHE_TTL_MS = 15_000;
+const UPSTREAM_TIMEOUT_MS = 8_000;
+
 const apiKeyRegistry = new Map<string, RegisteredKey>();
+const negativeKeyCache = new Map<string, number>();
+const inflightKeyLookups = new Map<string, Promise<RegisteredKey | null>>();
 const KEY_CACHE_FILE = path.resolve(process.cwd(), '.ria_api_keys.json');
+
+function evictOldestIfNeeded<K, V>(map: Map<K, V>, maxSize: number) {
+  while (map.size >= maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+// Periodic cleanup prevents memory creep on long-lived Render / Cloud Run instances
+setInterval(() => {
+  const now = Date.now();
+  const oneMinAgo = now - 60_000;
+  for (const [hash, ts] of negativeKeyCache.entries()) {
+    if (now - ts > NEG_KEY_CACHE_TTL_MS) negativeKeyCache.delete(hash);
+  }
+  for (const [hash, entry] of apiKeyRegistry.entries()) {
+    entry.requestTimestamps = entry.requestTimestamps.filter((t) => t > oneMinAgo);
+    entry.tokenBuckets = entry.tokenBuckets.filter((b) => b.ts > oneMinAgo);
+    if (apiKeyRegistry.size > MAX_KEY_CACHE / 2 && now - entry.cachedAt > 10 * 60_000 && entry.requestTimestamps.length === 0) {
+      apiKeyRegistry.delete(hash);
+    }
+  }
+}, 60_000).unref();
 
 function loadPersistedKeys() {
   try {
@@ -94,6 +155,7 @@ function loadPersistedKeys() {
           ...k,
           requestTimestamps: [],
           tokenBuckets: [],
+          cachedAt: Date.now(),
         });
       }
     }
@@ -164,37 +226,54 @@ function getFirebaseRestConfig(): { projectId: string; databaseId: string } {
 
 async function verifyApiKeyInFirestore(keyHash: string): Promise<RegisteredKey | null> {
   if (!/^[a-f0-9]{64}$/.test(keyHash)) return null;
-  try {
-    const { projectId, databaseId } = getFirebaseRestConfig();
-    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/apiKeyLookup/${keyHash}`;
-    const res = await fetch(url);
-    if (!res.ok) return null;
-    const data = (await res.json()) as {
-      fields?: Record<string, { stringValue?: string; integerValue?: string; doubleValue?: number }>;
-    };
-    const f = data.fields;
-    if (!f) return null;
-    const num = (k: string, fallback: number) => {
-      const v = f[k];
-      if (!v) return fallback;
-      if (typeof v.doubleValue === 'number') return v.doubleValue;
-      if (v.integerValue !== undefined) return Number(v.integerValue) || fallback;
-      return fallback;
-    };
-    return {
-      keyHash,
-      keyPrefix: f.keyPrefix?.stringValue || 'ria_live_',
-      ownerId: f.ownerId?.stringValue || 'user',
-      rpmLimit: Math.max(1, num('rpmLimit', 60)),
-      tpmLimit: Math.max(100, num('tpmLimit', 120000)),
-      dailyTokenLimit: Math.max(1000, num('dailyTokenLimit', 1000000)),
-      status: f.status?.stringValue === 'revoked' ? 'revoked' : 'active',
-      requestTimestamps: [],
-      tokenBuckets: [],
-    };
-  } catch {
-    return null;
-  }
+  const inflight = inflightKeyLookups.get(keyHash);
+  if (inflight) return inflight;
+
+  const task = (async (): Promise<RegisteredKey | null> => {
+    try {
+      const { projectId, databaseId } = getFirebaseRestConfig();
+      const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/apiKeyLookup/${keyHash}`;
+      const res = await fetch(url, { signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) });
+      if (res.status === 404) {
+        evictOldestIfNeeded(negativeKeyCache, MAX_KEY_CACHE);
+        negativeKeyCache.set(keyHash, Date.now());
+        return null;
+      }
+      if (!res.ok) return null;
+      const data = (await res.json()) as {
+        fields?: Record<string, { stringValue?: string; integerValue?: string; doubleValue?: number }>;
+      };
+      const f = data.fields;
+      if (!f) return null;
+      const num = (k: string, fallback: number) => {
+        const v = f[k];
+        if (!v) return fallback;
+        if (typeof v.doubleValue === 'number') return v.doubleValue;
+        if (v.integerValue !== undefined) return Number(v.integerValue) || fallback;
+        return fallback;
+      };
+      negativeKeyCache.delete(keyHash);
+      return {
+        keyHash,
+        keyPrefix: f.keyPrefix?.stringValue || 'ria_live_',
+        ownerId: f.ownerId?.stringValue || 'user',
+        rpmLimit: Math.max(1, num('rpmLimit', 60)),
+        tpmLimit: Math.max(100, num('tpmLimit', 120000)),
+        dailyTokenLimit: Math.max(1000, num('dailyTokenLimit', 1000000)),
+        status: f.status?.stringValue === 'revoked' ? 'revoked' : 'active',
+        requestTimestamps: [],
+        tokenBuckets: [],
+        cachedAt: Date.now(),
+      };
+    } catch {
+      return null;
+    } finally {
+      inflightKeyLookups.delete(keyHash);
+    }
+  })();
+
+  inflightKeyLookups.set(keyHash, task);
+  return task;
 }
 
 async function recordApiKeyUsageInFirestore(opts: {
@@ -218,6 +297,7 @@ async function recordApiKeyUsageInFirestore(opts: {
     await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(5_000),
       body: JSON.stringify({
         writes: [
           {
@@ -312,8 +392,14 @@ function formatInteractionError(err: unknown): { status: number; message: string
 
 // ---------- Health ----------
 app.get('/api/health', (_req: Request, res: Response) => {
+  const mem = process.memoryUsage();
   res.json({
     ok: true,
+    uptimeSec: Math.round(process.uptime()),
+    memoryMb: Math.round(mem.rss / (1024 * 1024)),
+    brainLoaded: Boolean(serverBrain),
+    brainVersion: serverBrain?.version || null,
+    picturesLoaded: serverPictures.length,
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
     paystackConfigured: Boolean(process.env.PAYSTACK_SECRET_KEY),
     timestamp: new Date().toISOString(),
@@ -446,7 +532,7 @@ app.post('/api/ria/chat', async (req: Request, res: Response) => {
       requestPayload.tools = [{ type: 'google_search' }];
     }
 
-    const interaction = await ai.interactions.create(requestPayload as never);
+    const interaction = await getAiClient().interactions.create(requestPayload as never);
     const text = interaction.output_text || '';
     const latencyMs = Date.now() - startedAt;
 
@@ -525,7 +611,7 @@ app.post('/api/ria/transcribe', async (req: Request, res: Response) => {
   }
   const startedAt = Date.now();
   try {
-    const interaction = await audioAi.interactions.create({
+    const interaction = await getAudioAiClient().interactions.create({
       model: 'gemini-3.5-transcribe',
       input: [
         { type: 'audio', data: parsed.data.audioBase64, mime_type: parsed.data.mimeType },
@@ -568,7 +654,7 @@ app.post('/api/ria/tts', async (req: Request, res: Response) => {
   }
   const startedAt = Date.now();
   try {
-    const interaction = await audioAi.interactions.create({
+    const interaction = await getAudioAiClient().interactions.create({
       model: 'gemini-3.8-flash-lite-tts',
       input: [
         {
@@ -620,7 +706,7 @@ app.post('/api/ria/visual', async (req: Request, res: Response) => {
   }
   const startedAt = Date.now();
   try {
-    const interaction = await ai.interactions.create({
+    const interaction = await getAiClient().interactions.create({
       model: 'gemini-helium',
       input: `Create a clean, crisp, self-contained SVG illustration (viewBox="0 0 800 500") representing: "${parsed.data.prompt}". Use refined gradients, balanced geometric shapes, clean typography if helpful, and zero external images or scripts.`,
       system_instruction: 'Return valid JSON matching the requested schema. Do NOT include <script>, onload, onclick, or external href attributes inside the SVG.',
@@ -686,11 +772,14 @@ app.post('/api/keys/register', (req: Request, res: Response) => {
     return;
   }
   const existing = apiKeyRegistry.get(parsed.data.keyHash);
+  evictOldestIfNeeded(apiKeyRegistry, MAX_KEY_CACHE);
   apiKeyRegistry.set(parsed.data.keyHash, {
     ...parsed.data,
     requestTimestamps: existing?.requestTimestamps ?? [],
     tokenBuckets: existing?.tokenBuckets ?? [],
+    cachedAt: Date.now(),
   });
+  negativeKeyCache.delete(parsed.data.keyHash);
   savePersistedKeys();
   res.json({ ok: true });
 });
@@ -704,8 +793,10 @@ app.delete('/api/keys/:keyHash', (req: Request, res: Response) => {
   const existing = apiKeyRegistry.get(keyHash);
   if (existing) {
     existing.status = 'revoked';
+    existing.cachedAt = Date.now();
     savePersistedKeys();
   }
+  negativeKeyCache.set(keyHash, Date.now());
   res.json({ ok: true });
 });
 
@@ -729,6 +820,141 @@ interface ServerPictureSample {
   description: string;
 }
 let serverPictures: ServerPictureSample[] = [];
+let serverPicturesFetchedAt = 0;
+let inflightBrainFetch: Promise<ServerBrainSnapshot | null> | null = null;
+let inflightPicturesFetch: Promise<ServerPictureSample[]> | null = null;
+const BRAIN_REFRESH_TTL_MS = 60_000;
+
+interface FirestoreRestField {
+  stringValue?: string;
+  integerValue?: string;
+  doubleValue?: number;
+  booleanValue?: boolean;
+}
+
+function fsStr(fields: Record<string, FirestoreRestField> | undefined, key: string): string {
+  return fields?.[key]?.stringValue ?? '';
+}
+function fsNum(fields: Record<string, FirestoreRestField> | undefined, key: string): number {
+  const f = fields?.[key];
+  if (!f) return 0;
+  if (typeof f.doubleValue === 'number') return f.doubleValue;
+  if (f.integerValue !== undefined) return Number(f.integerValue) || 0;
+  return 0;
+}
+function fsBool(fields: Record<string, FirestoreRestField> | undefined, key: string): boolean {
+  return Boolean(fields?.[key]?.booleanValue);
+}
+
+// Auto-hydrate published Cloud Brain from Firestore after Render cold starts / redeploys
+async function ensureServerBrain(): Promise<ServerBrainSnapshot | null> {
+  if (serverBrain && Date.now() - serverBrain.updatedAt < BRAIN_REFRESH_TTL_MS) {
+    return serverBrain;
+  }
+  if (inflightBrainFetch) return inflightBrainFetch;
+
+  inflightBrainFetch = (async (): Promise<ServerBrainSnapshot | null> => {
+    try {
+      const { projectId, databaseId } = getFirebaseRestConfig();
+      const base = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents`;
+      const manifestRes = await fetch(`${base}/riaBrain/global`, { signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) });
+      if (!manifestRes.ok) return serverBrain;
+      const manifestDoc = (await manifestRes.json()) as { fields?: Record<string, FirestoreRestField> };
+      const fields = manifestDoc.fields;
+      if (!fields || !fsBool(fields, 'isPublic')) return serverBrain;
+
+      const version = fsStr(fields, 'version') || '1.0.0';
+      const shardCount = Math.min(20, Math.max(1, fsNum(fields, 'shardCount') || 1));
+      const safeVer = version.trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+
+      const parts: string[] = [];
+      for (let i = 0; i < shardCount; i++) {
+        let shardRes = await fetch(`${base}/riaBrainShards/v_${safeVer}_shard_${i}`, {
+          signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+        });
+        if (!shardRes.ok && i === 0) {
+          shardRes = await fetch(`${base}/riaBrainShards/shard_0`, { signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) });
+        }
+        if (!shardRes.ok) continue;
+        const shardDoc = (await shardRes.json()) as { fields?: Record<string, FirestoreRestField> };
+        const payload = fsStr(shardDoc.fields, 'payload');
+        if (payload) parts.push(payload);
+      }
+
+      if (parts.length === 0) return serverBrain;
+      const assembled = JSON.parse(parts.join('')) as {
+        vocab?: string[];
+        ngrams?: Record<string, Array<[string, number]>>;
+        trigrams?: Record<string, Array<[string, number]>>;
+        knowledge?: Array<{ intent?: string; prompt?: string; response?: string }>;
+      };
+      if (!Array.isArray(assembled.knowledge)) return serverBrain;
+
+      serverBrain = {
+        version: version.slice(0, 32),
+        vocab: Array.isArray(assembled.vocab) ? assembled.vocab.slice(0, 1800) : [],
+        ngrams: assembled.ngrams && typeof assembled.ngrams === 'object' ? assembled.ngrams : {},
+        trigrams: assembled.trigrams && typeof assembled.trigrams === 'object' ? assembled.trigrams : {},
+        knowledge: assembled.knowledge.slice(0, 350).map((k) => ({
+          intent: String(k.intent || 'general').slice(0, 64),
+          prompt: String(k.prompt || '').slice(0, 600),
+          response: String(k.response || '').slice(0, 4000),
+        })),
+        updatedAt: Date.now(),
+      };
+      return serverBrain;
+    } catch {
+      return serverBrain;
+    } finally {
+      inflightBrainFetch = null;
+    }
+  })();
+
+  return inflightBrainFetch;
+}
+
+async function ensureServerPictures(): Promise<ServerPictureSample[]> {
+  if (serverPicturesFetchedAt > 0 && Date.now() - serverPicturesFetchedAt < BRAIN_REFRESH_TTL_MS) {
+    return serverPictures;
+  }
+  if (inflightPicturesFetch) return inflightPicturesFetch;
+
+  inflightPicturesFetch = (async (): Promise<ServerPictureSample[]> => {
+    try {
+      const { projectId, databaseId } = getFirebaseRestConfig();
+      const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/riaPictureTraining?pageSize=50`;
+      const res = await fetch(url, { signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) });
+      if (!res.ok) return serverPictures;
+      const data = (await res.json()) as {
+        documents?: Array<{ name?: string; fields?: Record<string, FirestoreRestField> }>;
+      };
+      const items: ServerPictureSample[] = [];
+      for (const docItem of data.documents ?? []) {
+        const f = docItem.fields;
+        if (!f || !fsBool(f, 'isPublic')) continue;
+        const svg = serverSanitizeSvg(fsStr(f, 'svg')).slice(0, 250000);
+        if (!svg.includes('<svg')) continue;
+        items.push({
+          id: (docItem.name || '').split('/').pop() || `pic_${items.length}`,
+          title: fsStr(f, 'title').slice(0, 120) || 'Untitled',
+          tags: fsStr(f, 'tags').slice(0, 500),
+          svg,
+          css: fsStr(f, 'css').slice(0, 350000),
+          description: fsStr(f, 'description').slice(0, 400),
+        });
+      }
+      serverPictures = items;
+      serverPicturesFetchedAt = Date.now();
+      return serverPictures;
+    } catch {
+      return serverPictures;
+    } finally {
+      inflightPicturesFetch = null;
+    }
+  })();
+
+  return inflightPicturesFetch;
+}
 
 function serverSanitizeSvg(raw: string): string {
   return raw
@@ -815,10 +1041,12 @@ app.post('/api/brain/pictures-sync', (req: Request, res: Response) => {
     css: String(p.css || '').slice(0, 350000),
     description: String(p.description || '').slice(0, 400),
   })).filter((p) => p.svg.includes('<svg'));
+  serverPicturesFetchedAt = Date.now();
   res.json({ ok: true, count: serverPictures.length });
 });
 
-app.get('/api/brain/status', (_req: Request, res: Response) => {
+app.get('/api/brain/status', async (_req: Request, res: Response) => {
+  await Promise.all([ensureServerBrain(), ensureServerPictures()]);
   res.json({
     deployed: Boolean(serverBrain),
     version: serverBrain?.version || null,
@@ -905,13 +1133,17 @@ const BrainChatSchema = z.object({
 });
 
 // Lightweight Cloud Brain inference (no browser model download required)
-app.post('/api/brain/chat', (req: Request, res: Response) => {
+app.post('/api/brain/chat', async (req: Request, res: Response) => {
   const parsed = BrainChatSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid cloud brain request payload.' });
     return;
   }
   const startedAt = Date.now();
+  await ensureServerBrain();
+  if (understandPrompt(parsed.data.message).intentType === 'visual_gen') {
+    await ensureServerPictures();
+  }
   const { message, history = [], memories = [], attachments = [], thinkingLevel = 'medium' } = parsed.data;
   const temperature = parsed.data.temperature ?? thinkingToTemperature(thinkingLevel);
   const chatHistory: ChatTurn[] = history.map((h) => ({ role: h.role, content: h.content }));
@@ -1228,30 +1460,39 @@ app.post('/api/v1/chat/completions', async (req: Request, res: Response) => {
   const keyHash = sha256Hex(rawKey);
   let reg = apiKeyRegistry.get(keyHash);
 
-  // Always check Firestore lookup when missing, or if revoked status needs to be respected across devices
-  const firestoreLookup = await verifyApiKeyInFirestore(keyHash);
-  if (firestoreLookup) {
-    reg = {
-      ...firestoreLookup,
-      requestTimestamps: reg?.requestTimestamps ?? [],
-      tokenBuckets: reg?.tokenBuckets ?? [],
-    };
-    apiKeyRegistry.set(keyHash, reg);
-  } else if (!reg) {
-    const envMatch = getEnvKeyHashes().some((h) => matchesHashTimingSafe(keyHash, h));
-    if (envMatch) {
+  // TTL-cached API key check avoids hitting Firestore on every single request (scales to 1,000+ req/s)
+  const nowMs = Date.now();
+  const negHit = negativeKeyCache.get(keyHash);
+  const cacheFresh = Boolean(reg && nowMs - reg.cachedAt < KEY_CACHE_TTL_MS);
+
+  if (!cacheFresh && !(negHit && nowMs - negHit < NEG_KEY_CACHE_TTL_MS)) {
+    const firestoreLookup = await verifyApiKeyInFirestore(keyHash);
+    if (firestoreLookup) {
+      evictOldestIfNeeded(apiKeyRegistry, MAX_KEY_CACHE);
       reg = {
-        keyHash,
-        keyPrefix: rawKey.slice(0, 16),
-        ownerId: 'env',
-        rpmLimit: 120,
-        tpmLimit: 240000,
-        dailyTokenLimit: 10000000,
-        status: 'active',
-        requestTimestamps: [],
-        tokenBuckets: [],
+        ...firestoreLookup,
+        requestTimestamps: reg?.requestTimestamps ?? [],
+        tokenBuckets: reg?.tokenBuckets ?? [],
       };
       apiKeyRegistry.set(keyHash, reg);
+    } else if (!reg) {
+      const envMatch = getEnvKeyHashes().some((h) => matchesHashTimingSafe(keyHash, h));
+      if (envMatch) {
+        evictOldestIfNeeded(apiKeyRegistry, MAX_KEY_CACHE);
+        reg = {
+          keyHash,
+          keyPrefix: rawKey.slice(0, 16),
+          ownerId: 'env',
+          rpmLimit: 120,
+          tpmLimit: 240000,
+          dailyTokenLimit: 10000000,
+          status: 'active',
+          requestTimestamps: [],
+          tokenBuckets: [],
+          cachedAt: nowMs,
+        };
+        apiKeyRegistry.set(keyHash, reg);
+      }
     }
   }
 
@@ -1292,6 +1533,7 @@ app.post('/api/v1/chat/completions', async (req: Request, res: Response) => {
 
   // Serve directly from ria's own synced brain with multi-turn context (zero external Gemini dependency)
   if (modelName === 'ria-core' || modelName.startsWith('ria-core')) {
+    await ensureServerBrain();
     const lastUserIdx = [...normalizedMessages].map((m) => m.role).lastIndexOf('user');
     const lastUser = lastUserIdx >= 0 ? normalizedMessages[lastUserIdx].content : '';
     const historyTurns: ChatTurn[] = normalizedMessages
@@ -1377,7 +1619,7 @@ app.post('/api/v1/chat/completions', async (req: Request, res: Response) => {
     if (parsed.data.web_search) {
       payload.tools = [{ type: 'google_search' }];
     }
-    const interaction = await ai.interactions.create(payload as never);
+    const interaction = await getAiClient().interactions.create(payload as never);
     const content = interaction.output_text || '';
     const latencyMs = Math.max(1, Date.now() - startedAt);
     const outputTokens = estimateTokens(content);
@@ -1445,6 +1687,7 @@ app.post('/api/paystack/initialize', async (req: Request, res: Response) => {
   try {
     const response = await fetch('https://api.paystack.co/transaction/initialize', {
       method: 'POST',
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
       headers: {
         Authorization: `Bearer ${secretKey}`,
         'Content-Type': 'application/json',
@@ -1498,6 +1741,7 @@ app.get('/api/paystack/verify/:reference', async (req: Request, res: Response) =
   }
   try {
     const response = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, {
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
       headers: { Authorization: `Bearer ${secretKey}` },
     });
     const data = (await response.json()) as {
@@ -1517,9 +1761,30 @@ app.get('/api/paystack/verify/:reference', async (req: Request, res: Response) =
   }
 });
 
+// Return JSON 404 for unknown API routes instead of falling through to index.html
+app.all('/api/*', (_req: Request, res: Response) => {
+  res.status(404).json({ error: 'API route not found.' });
+});
+
+// Clean JSON error handler for malformed JSON / oversized payloads (no stack traces leaked)
+app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  const e = err as { status?: number; type?: string; message?: string };
+  if (e?.type === 'entity.too.large') {
+    res.status(413).json({ error: 'Request payload exceeds the 20 MB limit.' });
+    return;
+  }
+  if (e instanceof SyntaxError && 'status' in e && e.status === 400) {
+    res.status(400).json({ error: 'Malformed JSON request body.' });
+    return;
+  }
+  console.error('Unhandled server error:', e?.message || err);
+  res.status(500).json({ error: 'Internal server error.' });
+});
+
 // ---------- Vite / Static Serving ----------
 async function startServer() {
-  if (process.env.NODE_ENV !== 'production') {
+  if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -1527,10 +1792,19 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
+    // Long-term immutable cache for hashed Vite bundles saves bandwidth on Render
+    app.use(
+      '/assets',
+      express.static(path.join(distDir, 'assets'), {
+        maxAge: '1y',
+        immutable: true,
+      })
+    );
+    app.use(express.static(distDir, { maxAge: '1h', index: false }));
     app.get('*', (_req, res) => {
       const indexFile = path.join(distDir, 'index.html');
       if (fs.existsSync(indexFile)) {
+        res.setHeader('Cache-Control', 'no-cache');
         res.sendFile(indexFile);
       } else {
         res.status(404).send('Build output missing. Run npm run build.');
@@ -1538,9 +1812,18 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`ria server running on http://localhost:${PORT}`);
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`ria server running on http://0.0.0.0:${PORT} (${IS_PROD ? 'production' : 'development'})`);
   });
+
+  // Graceful shutdown for zero-downtime Render / Cloud Run deploys
+  const shutdown = (signal: string) => {
+    console.log(`Received ${signal}; closing server gracefully...`);
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(1), 10_000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 startServer();
