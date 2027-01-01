@@ -1,4 +1,5 @@
 import type { ThinkingLevel } from './types';
+import { lookupDictionaryDefinition } from './riaDictionary';
 
 export interface LightweightKnowledgeItem {
   id?: string;
@@ -14,6 +15,7 @@ export interface LearnedBrainLike {
   intents?: string[];
   ngrams?: Record<string, Array<[string, number]>>;
   trigrams?: Record<string, Array<[string, number]>>;
+  dictionary?: Record<string, string>;
   knowledge: LightweightKnowledgeItem[];
 }
 
@@ -344,22 +346,54 @@ export function synthesizeIntelligentResponse(opts: {
   const hasRichBrain = Boolean(brain && brain.knowledge.length > 0);
   const isGreeting = understanding.intentType === 'greeting';
 
-  // Friendly varied greeting (never robotic identical string every time)
-  if (isGreeting && (!top1 || top1.score < 0.55 || temperature >= 0.35)) {
+  // Friendly varied greeting (always varies even at the same thinking level)
+  if (isGreeting && (!top1 || top1.score < 0.72 || rng() < 0.85)) {
     const greetings = [
       'Hey! Good to hear from you. What are we thinking through today?',
       'Hello! I am ria — ready to reason through questions, analyze files or images, or create something new.',
       'Hi there! Ask me a question, share an image or file, or tell me what you want to build.',
       'Good to see you! I am listening — what would you like to explore or create?',
+      'Hey there! Bring me an idea, a word to define, or a visual to create.',
     ];
     const extra =
-      brain && brain.vocab && brain.vocab.length > 20 && thinkingLevel === 'high'
+      brain && brain.vocab && brain.vocab.length > 20 && (thinkingLevel === 'high' || rng() < 0.4)
         ? ` My current brain holds ${brain.knowledge.length} learned concept(s) and ${brain.vocab.length.toLocaleString()} vocabulary token(s).`
         : '';
     reasoningSteps.push('Generated varied greeting from dialog policy.');
     return {
       text: pickOne(greetings, rng) + extra,
       confidence: 0.92,
+      isUnknown: false,
+      reasoningSteps,
+      strategy: 'exact_match',
+      temperature,
+    };
+  }
+
+  // Dictionary weights lookup for explicit definitions or single-word lookups
+  const dictHit = lookupDictionaryDefinition(prompt, brain?.dictionary);
+  if (dictHit && (!top1 || top1.score < 0.65)) {
+    const dictLeads = [
+      `**${dictHit.term}** — ${dictHit.definition}`,
+      `Here is the definition of **${dictHit.term}**: ${dictHit.definition}`,
+      `From my dictionary weights, **${dictHit.term}** means: ${dictHit.definition}`,
+      `In plain terms, **${dictHit.term}** is defined as: ${dictHit.definition}`,
+    ];
+    const vocabFollow = brain
+      ? generateFromLearnedModel(brain, [dictHit.term, ...understanding.topics], {
+          maxWords: 16,
+          temperature: Math.max(0.45, temperature),
+          seed: opts.seed,
+        })
+      : '';
+    const extraNote =
+      vocabFollow && !vocabFollow.toLowerCase().includes(dictHit.definition.slice(0, 18).toLowerCase()) && (thinkingLevel === 'high' || rng() < 0.5)
+        ? `\n\n*Related context:* ${vocabFollow}`
+        : '';
+    reasoningSteps.push(`Resolved "${dictHit.term}" from dictionary weights.`);
+    return {
+      text: `${pickOne(dictLeads, rng)}${extraNote}`,
+      confidence: 0.88,
       isUnknown: false,
       reasoningSteps,
       strategy: 'exact_match',
@@ -412,43 +446,70 @@ export function synthesizeIntelligentResponse(opts: {
     };
   }
 
-  // Strong single match — add adaptive framing when temperature is higher or thinking deeply
+  // Strong single match — always generate varied framing & fresh angles even at the same thinking level
   if (top1 && top1.score >= 0.42) {
     const base = top1.item.response.trim();
     const isCode = /```/.test(base);
     let text = base;
+    const effectiveTemp = Math.max(0.45, temperature);
 
-    if (!isCode && top2 && top2.score >= 0.28 && top2.item.response !== top1.item.response && (thinkingLevel === 'high' || temperature >= 0.72)) {
-      const relatedSentences = splitSentences(top2.item.response);
-      if (relatedSentences.length > 0) {
-        const insight = pickOne(relatedSentences, rng);
-        const connectors = [
-          '\n\n**Related angle from my training:** ',
-          '\n\n**Connecting another learned idea:** ',
-          '\n\n**Worth noting alongside this:** ',
-        ];
-        text = `${base}${pickOne(connectors, rng)}${insight}`;
-        reasoningSteps.push(
-          `Blended top knowledge "${top1.item.intent}" (${top1.score.toFixed(2)}) with related "${top2.item.intent}" (${top2.score.toFixed(2)}).`
-        );
-      }
-    } else if (!isCode && temperature >= 0.6 && understanding.intentType !== 'code_gen') {
+    if (!isCode && understanding.intentType !== 'code_gen') {
       const sents = splitSentences(base);
       if (sents.length >= 3 && understanding.formatHints.wantsShort) {
         text = sents.slice(0, 2).join(' ');
         reasoningSteps.push('Condensed answer to match concise prompt intent.');
-      } else if (sents.length >= 2 && temperature >= 0.72) {
+      } else {
         const openers = [
           'Looking at what I have learned: ',
-          'Here is how I think about that — ',
-          'From my perspective: ',
-          'In short, based on my training: ',
+          'Here is my take on that — ',
+          'From my trained knowledge: ',
+          'To put it clearly: ',
+          'Based on my weights: ',
         ];
-        text = `${pickOne(openers, rng)}${base}`;
-        reasoningSteps.push('Applied high-temperature creative framing.');
+        const closers = [
+          '',
+          '\n\nAsk me to dive deeper, compare angles, or create a file/visual for this.',
+          '\n\nI can also rephrase this or connect it to a related topic if you want.',
+        ];
+        const chosenOpener = pickOne(openers, rng);
+        const chosenBody =
+          sents.length >= 3 && rng() < 0.35
+            ? [sents[0], ...sents.slice(1).sort(() => rng() - 0.5)].join(' ')
+            : base;
+        text = `${chosenOpener}${chosenBody}`;
+
+        if (top2 && top2.score >= 0.22 && top2.item.response !== top1.item.response && rng() < 0.7) {
+          const relatedSentences = splitSentences(top2.item.response);
+          if (relatedSentences.length > 0) {
+            const insight = pickOne(relatedSentences, rng);
+            const connectors = [
+              '\n\n**Related angle from my training:** ',
+              '\n\n**Connecting another learned idea:** ',
+              '\n\n**Worth noting alongside this:** ',
+            ];
+            text += `${pickOne(connectors, rng)}${insight}`;
+            reasoningSteps.push(
+              `Blended top knowledge "${top1.item.intent}" (${top1.score.toFixed(2)}) with related "${top2.item.intent}" (${top2.score.toFixed(2)}).`
+            );
+          }
+        } else if (brain && rng() < 0.55) {
+          const genLine = generateFromLearnedModel(brain, understanding.topics, {
+            maxWords: 16,
+            temperature: effectiveTemp,
+            seed: opts.seed,
+          });
+          if (genLine && genLine.length > 18 && !text.toLowerCase().includes(genLine.slice(0, 16).toLowerCase())) {
+            text += `\n\n*Additional thought:* ${genLine}`;
+            reasoningSteps.push('Added varied n-gram continuation at same thinking level.');
+          } else {
+            text += pickOne(closers, rng);
+          }
+        } else {
+          reasoningSteps.push(`Strong match on "${top1.item.intent}" (score ${top1.score.toFixed(2)}) with varied framing.`);
+        }
       }
     } else {
-      reasoningSteps.push(`Strong match on "${top1.item.intent}" (score ${top1.score.toFixed(2)}).`);
+      reasoningSteps.push(`Strong code/structured match on "${top1.item.intent}" (score ${top1.score.toFixed(2)}).`);
     }
 
     return {

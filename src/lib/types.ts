@@ -223,6 +223,7 @@ export interface PendingInsightItem {
   label: string;
   sharedTopics: string[];
   score: number;
+  modality?: 'text' | 'image';
   createdAt: number;
 }
 

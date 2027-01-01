@@ -14,6 +14,7 @@ import {
   thinkingToTemperature,
   understandPrompt,
 } from './riaThinking';
+import { buildDictionaryWeights } from './riaDictionary';
 import type {
   Attachment,
   GeneratedFile,
@@ -49,6 +50,7 @@ export interface RiaBrainWeights {
   b2: number[]; // numIntents
   ngrams: Record<string, Array<[string, number]>>;
   trigrams?: Record<string, Array<[string, number]>>;
+  dictionary?: Record<string, string>;
   knowledge: RiaBrainKnowledgeItem[];
   trainingStats: {
     epochs: number;
@@ -58,6 +60,7 @@ export interface RiaBrainWeights {
     parameterCount: number;
     ngramCount: number;
     qaCount: number;
+    dictionaryCount?: number;
     trainedAt: number;
   };
 }
@@ -384,7 +387,9 @@ export function trainRiaBrain(
     options.onProgress?.(epoch, avgLoss);
   }
 
-  const parameterCount = W1.length + b1.length + W2.length + b2.length + ngramTotal + vocab.length;
+  const dictionary = buildDictionaryWeights(effectiveSamples);
+  const dictCount = Object.keys(dictionary).length;
+  const parameterCount = W1.length + b1.length + W2.length + b2.length + ngramTotal + vocab.length + dictCount;
   const knowledge: RiaBrainKnowledgeItem[] = effectiveSamples.slice(0, 350).map((s) => ({
     id: s.id,
     kind: s.kind,
@@ -396,7 +401,7 @@ export function trainRiaBrain(
 
   return {
     version: options.version,
-    architecture: 'ria-core v2 (MLP + Trigram/Bigram + Multimodal)',
+    architecture: 'ria-core v2 (MLP + Trigram/Bigram + Dictionary + Multimodal)',
     vocab,
     intents,
     inputDim: INPUT_DIM,
@@ -407,6 +412,7 @@ export function trainRiaBrain(
     b2: Array.from(b2, round4),
     ngrams,
     trigrams,
+    dictionary,
     knowledge,
     trainingStats: {
       epochs,
@@ -416,6 +422,7 @@ export function trainRiaBrain(
       parameterCount,
       ngramCount: ngramTotal,
       qaCount: knowledge.length,
+      dictionaryCount: dictCount,
       trainedAt: Date.now(),
     },
   };
@@ -894,6 +901,75 @@ export function estimateBrainStorageStats(brain: RiaBrainWeights | null): {
     firestoreDocLimitBytes: limit,
     pctOfSingleDoc: pct,
     recommendExternalStorage: jsonBytes >= 650_000,
+  };
+}
+
+/**
+ * Compacts model weights for Render 512MB RAM headroom by pruning low-frequency
+ * n-gram/trigram edges, capping vocabulary & dictionary tables, and rounding floats.
+ */
+export function compactRiaBrain(
+  brain: RiaBrainWeights,
+  opts: { maxVocab?: number; maxNgrams?: number; maxTrigrams?: number; maxPerKey?: number; maxDict?: number } = {}
+): { brain: RiaBrainWeights; beforeBytes: number; afterBytes: number; savedBytes: number } {
+  const beforeBytes = new TextEncoder().encode(JSON.stringify(brain)).length;
+  const maxVocab = opts.maxVocab ?? 1200;
+  const maxNgrams = opts.maxNgrams ?? 900;
+  const maxTrigrams = opts.maxTrigrams ?? 750;
+  const maxPerKey = opts.maxPerKey ?? 5;
+  const maxDict = opts.maxDict ?? 140;
+
+  const pruneTable = (
+    table: Record<string, Array<[string, number]>> | undefined,
+    limit: number
+  ): Record<string, Array<[string, number]>> => {
+    if (!table) return {};
+    const entries = Object.entries(table)
+      .map(([k, list]) => {
+        const trimmed = list
+          .filter(([, cnt]) => cnt >= 1)
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, maxPerKey);
+        const total = trimmed.reduce((s, [, cnt]) => s + cnt, 0);
+        return { k, trimmed, total };
+      })
+      .filter((e) => e.trimmed.length > 0)
+      .sort((a, b) => b.total - a.total)
+      .slice(0, limit);
+    const out: Record<string, Array<[string, number]>> = {};
+    for (const e of entries) out[e.k] = e.trimmed;
+    return out;
+  };
+
+  const ngrams = pruneTable(brain.ngrams, maxNgrams);
+  const trigrams = pruneTable(brain.trigrams, maxTrigrams);
+  const dictEntries = Object.entries(brain.dictionary || {}).slice(0, maxDict);
+  const dictionary = Object.fromEntries(dictEntries);
+  const r3 = (v: number) => Math.round(v * 1000) / 1000;
+
+  const compacted: RiaBrainWeights = {
+    ...brain,
+    vocab: brain.vocab.slice(0, maxVocab),
+    W1: brain.W1.map(r3),
+    b1: brain.b1.map(r3),
+    W2: brain.W2.map(r3),
+    b2: brain.b2.map(r3),
+    ngrams,
+    trigrams,
+    dictionary,
+    trainingStats: {
+      ...brain.trainingStats,
+      vocabSize: Math.min(brain.vocab.length, maxVocab),
+      ngramCount: Object.values(ngrams).reduce((s, list) => s + list.length, 0),
+      dictionaryCount: dictEntries.length,
+    },
+  };
+  const afterBytes = new TextEncoder().encode(JSON.stringify(compacted)).length;
+  return {
+    brain: compacted,
+    beforeBytes,
+    afterBytes,
+    savedBytes: Math.max(0, beforeBytes - afterBytes),
   };
 }
 

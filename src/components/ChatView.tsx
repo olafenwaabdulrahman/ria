@@ -16,6 +16,7 @@ import {
   MessageSquare,
   Mic,
   MicOff,
+  MoreVertical,
   Paperclip,
   Plus,
   Search,
@@ -373,7 +374,10 @@ export function ChatView({
   const [webSearch, setWebSearch] = useState(false);
   const [systemPrompt, setSystemPrompt] = useState('');
   const [showSystemDrawer, setShowSystemDrawer] = useState(false);
-  const [showMobileChats, setShowMobileChats] = useState(false);
+  const [showChatsDrawer, setShowChatsDrawer] = useState(false);
+  const [showHeaderMenu, setShowHeaderMenu] = useState(false);
+  const [visualMode, setVisualMode] = useState(false);
+  const headerMenuRef = useRef<HTMLDivElement | null>(null);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [isSending, setIsSending] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
@@ -424,6 +428,24 @@ export function ChatView({
       // Ignore storage errors
     }
   }, [voiceAutoSend]);
+
+  useEffect(() => {
+    if (!showHeaderMenu) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (headerMenuRef.current && !headerMenuRef.current.contains(e.target as Node)) {
+        setShowHeaderMenu(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowHeaderMenu(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [showHeaderMenu]);
 
   const filteredConversations = chatSearch.trim()
     ? conversations.filter((c) =>
@@ -799,13 +821,15 @@ export function ChatView({
     }
   };
 
-  const handleGenerateVisual = async () => {
-    const prompt = input.trim();
+  const handleGenerateVisual = async (overridePrompt?: string) => {
+    const prompt = (overridePrompt ?? input).trim();
     if (!prompt || isGeneratingVisual) {
-      setNotice('Type a visual description in the message box, then click Create Visual.');
+      setVisualMode((v) => !v);
+      setNotice(null);
       return;
     }
     setNotice(null);
+    setVisualMode(false);
     setIsGeneratingVisual(true);
     const convId = activeConversationId || generateSafeId('conv');
     const useNative = !isExternalAssist || !navigator.onLine;
@@ -948,6 +972,10 @@ export function ChatView({
     e?.preventDefault();
     const trimmed = (overrideText ?? input).trim();
     if ((!trimmed && attachments.length === 0) || isSending) return;
+    if (visualMode && trimmed && attachments.length === 0) {
+      await handleGenerateVisual(trimmed);
+      return;
+    }
 
     if (recognitionRef.current) {
       stopDictation(true);
@@ -1295,78 +1323,15 @@ export function ChatView({
 
   return (
     <div className="flex h-[calc(100vh-4rem)] min-h-0">
-      {/* Conversation History Column */}
-      <div className="hidden lg:flex w-60 shrink-0 flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1623]">
-        <div className="p-3 border-b border-slate-200 dark:border-slate-800 space-y-2">
-          <button
-            onClick={onNewConversation}
-            className="w-full h-9 px-3 flex items-center justify-center gap-2 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            New conversation
-          </button>
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" />
-            <input
-              value={chatSearch}
-              onChange={(e) => setChatSearch(e.target.value)}
-              placeholder="Search chats..."
-              className="w-full h-8 pl-8 pr-2.5 text-xs bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
-            />
-          </div>
-        </div>
-        <div className="flex-1 overflow-y-auto p-2 space-y-1">
-          {filteredConversations.length === 0 ? (
-            <p className="px-2 py-4 text-xs text-slate-500 dark:text-slate-400">
-              {chatSearch.trim()
-                ? 'No chats match your search.'
-                : isGuest
-                  ? 'Guest chats are temporary and disappear when you close this browser or app.'
-                  : 'Conversations are saved automatically in IndexedDB and synced when signed in.'}
-            </p>
-          ) : (
-            filteredConversations.map((c) => (
-              <div
-                key={c.id}
-                className={`group flex items-center justify-between gap-1 px-2.5 py-2 rounded-lg text-xs cursor-pointer transition-colors ${
-                  c.id === activeConversationId
-                    ? 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white font-medium'
-                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/50'
-                }`}
-                onClick={() => onSelectConversation(c.id)}
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="truncate">{c.title}</div>
-                  <div className="text-[11px] text-slate-400 dark:text-slate-500 tabular-nums">
-                    {c.mode === 'local' ? 'Local' : 'Cloud'} · {c.tokenCount.toLocaleString()} tok
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  aria-label="Delete conversation"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onDeleteConversation(c.id);
-                  }}
-                  className="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-400 hover:text-rose-500 transition-opacity"
-                >
-                  <Trash2 className="w-3 h-3" />
-                </button>
-              </div>
-            ))
-          )}
-        </div>
-      </div>
-
-      {/* Mobile Conversations Drawer */}
-      {showMobileChats && (
-        <div className="fixed inset-0 z-40 lg:hidden flex">
-          <div className="w-72 bg-white dark:bg-[#0F1623] border-r border-slate-200 dark:border-slate-800 flex flex-col">
+      {/* Conversations Overlay Drawer (opened from vertical 3-dot menu) */}
+      {showChatsDrawer && (
+        <div className="fixed inset-0 z-40 flex">
+          <div className="w-72 bg-white dark:bg-[#0F1623] border-r border-slate-200 dark:border-slate-800 flex flex-col shadow-xl">
             <div className="p-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
               <span className="text-sm font-semibold text-slate-900 dark:text-white">Chats ({conversations.length})</span>
               <button
                 type="button"
-                onClick={() => setShowMobileChats(false)}
+                onClick={() => setShowChatsDrawer(false)}
                 className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800"
               >
                 <X className="w-4 h-4" />
@@ -1377,7 +1342,7 @@ export function ChatView({
                 type="button"
                 onClick={() => {
                   onNewConversation();
-                  setShowMobileChats(false);
+                  setShowChatsDrawer(false);
                 }}
                 className="w-full h-9 px-3 flex items-center justify-center gap-2 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg"
               >
@@ -1397,7 +1362,11 @@ export function ChatView({
             <div className="flex-1 overflow-y-auto p-2 space-y-1">
               {filteredConversations.length === 0 ? (
                 <p className="px-2 py-4 text-xs text-slate-500">
-                  {chatSearch.trim() ? 'No matching chats.' : 'No saved chats yet.'}
+                  {chatSearch.trim()
+                    ? 'No matching chats.'
+                    : isGuest
+                      ? 'Guest chats are temporary and disappear when you close this browser or app.'
+                      : 'No saved chats yet.'}
                 </p>
               ) : (
                 filteredConversations.map((c) => (
@@ -1405,7 +1374,7 @@ export function ChatView({
                     key={c.id}
                     onClick={() => {
                       onSelectConversation(c.id);
-                      setShowMobileChats(false);
+                      setShowChatsDrawer(false);
                     }}
                     className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs cursor-pointer ${
                       c.id === activeConversationId
@@ -1435,7 +1404,7 @@ export function ChatView({
               )}
             </div>
           </div>
-          <div className="flex-1 bg-slate-950/40" onClick={() => setShowMobileChats(false)} />
+          <div className="flex-1 bg-slate-950/40" onClick={() => setShowChatsDrawer(false)} />
         </div>
       )}
 
@@ -1458,27 +1427,8 @@ export function ChatView({
           </div>
         )}
         {/* Toolbar */}
-        <div className="px-4 md:px-6 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1623] flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 flex-wrap">
-            {/* Mobile Chats switcher + New Chat */}
-            <button
-              type="button"
-              onClick={() => setShowMobileChats(true)}
-              className="lg:hidden h-7 px-2 flex items-center gap-1.5 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-md text-slate-700 dark:text-slate-200 whitespace-nowrap"
-            >
-              <MessageSquare className="w-3.5 h-3.5" />
-              Chats ({conversations.length})
-            </button>
-            <button
-              type="button"
-              onClick={onNewConversation}
-              className="lg:hidden h-7 px-2 flex items-center gap-1 text-xs font-medium bg-blue-600 text-white rounded-md whitespace-nowrap"
-              title="Start a new chat"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              New
-            </button>
-
+        <div className="px-4 md:px-6 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1623] flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0 flex-wrap">
             <div className="flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800">
               <button
                 type="button"
@@ -1514,38 +1464,6 @@ export function ChatView({
               </button>
             </div>
 
-            <select
-              aria-label="Select model"
-              value={mode === 'local' && localSelectedVersion ? `local:${localSelectedVersion}` : selectedModelKey}
-              onChange={(e) => {
-                const val = e.target.value;
-                onSelectModelKey(val);
-                if (val.startsWith('local:')) {
-                  onModeChange('local');
-                } else {
-                  onModeChange('cloud');
-                }
-              }}
-              className="h-7 px-2 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-700 dark:text-slate-200"
-            >
-              <option value="cloud:ria-core">
-                {brainManifest ? `Cloud Brain (ria-core v${brainManifest.version})` : 'Cloud Brain (ria-core)'}
-              </option>
-              {downloadedModels.length > 0 && (
-                <optgroup label="Downloaded (Offline IndexedDB)">
-                  {downloadedModels.map((dm) => (
-                    <option key={dm.version} value={`local:${dm.version}`}>
-                      ria-core v{dm.version} (Local)
-                    </option>
-                  ))}
-                </optgroup>
-              )}
-              <optgroup label="External Assist (Optional)">
-                <option value="ext:gemini-helium">Web Assist (Helium)</option>
-                <option value="ext:gemini-3.5-flash-lite">Web Assist (Flash Lite)</option>
-              </optgroup>
-            </select>
-
             {mode === 'local' && downloadedModels.length === 0 && (
               <button
                 type="button"
@@ -1555,18 +1473,6 @@ export function ChatView({
                 Download a model
               </button>
             )}
-
-            <select
-              aria-label="Thinking depth"
-              value={thinkingLevel}
-              onChange={(e) => setThinkingLevel(e.target.value as ThinkingLevel)}
-              className="h-7 px-2 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-700 dark:text-slate-200"
-            >
-              <option value="minimal">Think: Minimal</option>
-              <option value="low">Think: Low</option>
-              <option value="medium">Think: Medium</option>
-              <option value="high">Think: High</option>
-            </select>
 
             {isExternalAssist && (
               <button
@@ -1584,40 +1490,149 @@ export function ChatView({
             )}
           </div>
 
-          <div className="flex items-center gap-1.5 flex-wrap">
-            {messages.length > 0 && (
-              <>
-                <span className="hidden sm:inline text-[11px] text-slate-500 tabular-nums whitespace-nowrap mr-1">
-                  {messages.length} turn{messages.length === 1 ? '' : 's'}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => exportActiveConversation('md')}
-                  title="Export conversation as Markdown"
-                  className="h-7 px-2 flex items-center gap-1 text-xs text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white border border-slate-200 dark:border-slate-700 rounded-md whitespace-nowrap"
-                >
-                  <Download className="w-3 h-3" />
-                  .md
-                </button>
-                <button
-                  type="button"
-                  onClick={() => exportActiveConversation('json')}
-                  title="Export conversation as JSON"
-                  className="h-7 px-2 flex items-center gap-1 text-xs text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white border border-slate-200 dark:border-slate-700 rounded-md whitespace-nowrap"
-                >
-                  <Download className="w-3 h-3" />
-                  .json
-                </button>
-              </>
-            )}
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={() => setShowSystemDrawer((v) => !v)}
-              className="h-7 px-2.5 flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white border border-slate-200 dark:border-slate-700 rounded-md whitespace-nowrap"
+              className="h-8 px-2.5 flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white border border-slate-200 dark:border-slate-700 rounded-md whitespace-nowrap"
             >
               <Settings2 className="w-3.5 h-3.5" />
-              Instructions
+              <span className="hidden sm:inline">Instructions</span>
             </button>
+
+            <div className="relative" ref={headerMenuRef}>
+              <button
+                type="button"
+                aria-label="Chat options menu"
+                aria-expanded={showHeaderMenu}
+                onClick={() => setShowHeaderMenu((v) => !v)}
+                className={`h-8 w-8 flex items-center justify-center rounded-md border transition-colors ${
+                  showHeaderMenu
+                    ? 'border-blue-500 bg-blue-50 dark:bg-blue-950/50 text-blue-600 dark:text-blue-400'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                }`}
+              >
+                <MoreVertical className="w-4 h-4" />
+              </button>
+
+              {showHeaderMenu && (
+                <div className="absolute right-0 mt-2 w-72 z-30 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] shadow-xl p-2 space-y-2">
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowHeaderMenu(false);
+                        setShowChatsDrawer(true);
+                      }}
+                      className="h-8 px-2.5 flex items-center justify-center gap-1.5 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+                    >
+                      <MessageSquare className="w-3.5 h-3.5" />
+                      Chats ({conversations.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowHeaderMenu(false);
+                        onNewConversation();
+                      }}
+                      className="h-8 px-2.5 flex items-center justify-center gap-1.5 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg whitespace-nowrap"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      New chat
+                    </button>
+                  </div>
+
+                  <div className="border-t border-slate-100 dark:border-slate-800 pt-2 space-y-1.5">
+                    <label className="block text-[11px] font-medium text-slate-500 px-0.5">
+                      Model
+                    </label>
+                    <select
+                      aria-label="Select model"
+                      value={mode === 'local' && localSelectedVersion ? `local:${localSelectedVersion}` : selectedModelKey}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        onSelectModelKey(val);
+                        if (val.startsWith('local:')) {
+                          onModeChange('local');
+                        } else {
+                          onModeChange('cloud');
+                        }
+                      }}
+                      className="w-full h-8 px-2 text-xs bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-800 dark:text-slate-100"
+                    >
+                      <option value="cloud:ria-core">
+                        {brainManifest ? `Cloud Brain (ria-core v${brainManifest.version})` : 'Cloud Brain (ria-core)'}
+                      </option>
+                      {downloadedModels.length > 0 && (
+                        <optgroup label="Downloaded (Offline IndexedDB)">
+                          {downloadedModels.map((dm) => (
+                            <option key={dm.version} value={`local:${dm.version}`}>
+                              ria-core v{dm.version} (Local)
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      <optgroup label="External Assist (Optional)">
+                        <option value="ext:gemini-helium">Web Assist (Helium)</option>
+                        <option value="ext:gemini-3.5-flash-lite">Web Assist (Flash Lite)</option>
+                      </optgroup>
+                    </select>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="block text-[11px] font-medium text-slate-500 px-0.5">
+                      Thinking level
+                    </label>
+                    <select
+                      aria-label="Thinking depth"
+                      value={thinkingLevel}
+                      onChange={(e) => setThinkingLevel(e.target.value as ThinkingLevel)}
+                      className="w-full h-8 px-2 text-xs bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-800 dark:text-slate-100"
+                    >
+                      <option value="minimal">Think: Minimal</option>
+                      <option value="low">Think: Low</option>
+                      <option value="medium">Think: Medium</option>
+                      <option value="high">Think: High</option>
+                    </select>
+                  </div>
+
+                  <div className="border-t border-slate-100 dark:border-slate-800 pt-2 space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] font-medium text-slate-500 px-0.5">
+                      <span>Export chat</span>
+                      {messages.length > 0 && (
+                        <span className="tabular-nums">{messages.length} turn{messages.length === 1 ? '' : 's'}</span>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        disabled={messages.length === 0}
+                        onClick={() => {
+                          setShowHeaderMenu(false);
+                          exportActiveConversation('md');
+                        }}
+                        className="h-8 px-2 flex items-center justify-center gap-1.5 text-xs border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 whitespace-nowrap"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        .md
+                      </button>
+                      <button
+                        type="button"
+                        disabled={messages.length === 0}
+                        onClick={() => {
+                          setShowHeaderMenu(false);
+                          exportActiveConversation('json');
+                        }}
+                        className="h-8 px-2 flex items-center justify-center gap-1.5 text-xs border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 whitespace-nowrap"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        .json
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
@@ -2070,9 +2085,11 @@ export function ChatView({
                     ? 'Listening — speak now...'
                     : isTranscribing
                       ? 'Transcribing voice recording...'
-                      : mode === 'local'
-                        ? 'Ask ria offline (WASM + IndexedDB)...'
-                        : 'Message ria, ask to create files, or describe a visual...'
+                      : visualMode
+                        ? 'Describe the visual to create, then press Send...'
+                        : mode === 'local'
+                          ? 'Ask ria offline (WASM + IndexedDB)...'
+                          : 'Message ria, ask to create files, or describe a visual...'
                 }
                 className="w-full resize-none bg-transparent px-2 py-1 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
               />
@@ -2143,12 +2160,23 @@ export function ChatView({
                   </label>
                   <button
                     type="button"
-                    onClick={handleGenerateVisual}
+                    onClick={() => void handleGenerateVisual()}
                     disabled={isGeneratingVisual}
-                    className="h-8 px-2.5 flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap"
-                    title="Synthesize vector visual (SVG/PNG)"
+                    aria-pressed={visualMode || isGeneratingVisual}
+                    className={`h-8 px-2.5 flex items-center gap-1.5 text-xs rounded-md transition-all whitespace-nowrap ${
+                      isGeneratingVisual || visualMode
+                        ? 'bg-gradient-to-r from-violet-600 to-fuchsia-600 text-white shadow-sm ring-2 ring-violet-400/40 font-medium'
+                        : input.trim()
+                          ? 'bg-violet-50 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 border border-violet-300 dark:border-violet-700 hover:bg-violet-100 dark:hover:bg-violet-900/60'
+                          : 'text-slate-600 dark:text-slate-300 hover:bg-violet-50 dark:hover:bg-violet-950/40 hover:text-violet-600 dark:hover:text-violet-300'
+                    }`}
+                    title={visualMode ? 'Visual mode active — type a description and send (click to turn off)' : 'Synthesize vector visual (SVG/PNG)'}
                   >
-                    <ImageIcon className="w-3.5 h-3.5" />
+                    {isGeneratingVisual ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <ImageIcon className="w-3.5 h-3.5" />
+                    )}
                     <span className="hidden sm:inline">Visual</span>
                   </button>
                 </div>

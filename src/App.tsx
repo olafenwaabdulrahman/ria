@@ -59,6 +59,7 @@ import {
   ADMIN_EMAIL,
   STARTER_TRAINING_CORPUS,
   absorbUsageIntoLocalBrain,
+  compactRiaBrain,
   reassembleBrainFromShards,
   serializeBrainToShards,
   trainRiaBrain,
@@ -106,6 +107,17 @@ function WorkspaceApp() {
     pendingInsightCount: number;
     recentInsights: string[];
     pendingInsights: PendingInsightItem[];
+  } | null>(null);
+  const [serverMemory, setServerMemory] = useState<{
+    rssMb: number;
+    heapUsedMb: number;
+    renderLimitMb: number;
+    brainJsonBytes: number;
+    pictureBytes: number;
+    vocabSize: number;
+    ngramKeys: number;
+    trigramKeys: number;
+    dictionaryCount: number;
   } | null>(null);
 
   const authFetch = async (url: string, init: RequestInit = {}): Promise<Response> => {
@@ -1491,6 +1503,7 @@ function WorkspaceApp() {
           vocab: deployed.vocab,
           ngrams: deployed.ngrams,
           trigrams: deployed.trigrams,
+          dictionary: deployed.dictionary,
           knowledge: deployed.knowledge,
         }),
       }).catch(() => {});
@@ -1565,6 +1578,7 @@ function WorkspaceApp() {
           vocab: assembled.vocab,
           ngrams: assembled.ngrams,
           trigrams: assembled.trigrams,
+          dictionary: assembled.dictionary,
           knowledge: assembled.knowledge,
         }),
       }).catch(() => {});
@@ -1598,27 +1612,62 @@ function WorkspaceApp() {
     if (!res.ok) return;
     const data = (await res.json()) as {
       consolidation?: Parameters<typeof applyConsolidationPayload>[0];
+      memory?: typeof serverMemory;
     };
     applyConsolidationPayload(data.consolidation);
+    if (data.memory) setServerMemory(data.memory);
   };
 
   const handleRunConsolidation = async (): Promise<{ message: string; ok: boolean }> => {
     const res = await authFetch('/api/brain/consolidate', { method: 'POST' });
     const data = (await res.json().catch(() => ({}))) as {
       error?: string;
-      result?: { newBridgesAdded?: number; elapsedMs?: number };
+      result?: { newBridgesAdded?: number; visualInsightsAdded?: number; elapsedMs?: number };
       consolidation?: Parameters<typeof applyConsolidationPayload>[0];
+      memory?: typeof serverMemory;
     };
     if (data.consolidation) applyConsolidationPayload(data.consolidation);
+    if (data.memory) setServerMemory(data.memory);
     if (!res.ok) {
       return { ok: false, message: data.error || 'Could not run consolidation.' };
     }
     const added = data.result?.newBridgesAdded ?? 0;
+    const visual = data.result?.visualInsightsAdded ?? 0;
+    const visualNote = visual > 0 ? ` (${visual} image insight${visual === 1 ? '' : 's'})` : '';
     return {
       ok: true,
       message: added > 0
-        ? `Proposed ${added} new insight${added === 1 ? '' : 's'} in ${data.result?.elapsedMs ?? 0}ms.`
+        ? `Proposed ${added} new insight${added === 1 ? '' : 's'}${visualNote} in ${data.result?.elapsedMs ?? 0}ms.`
         : `Completed in ${data.result?.elapsedMs ?? 0}ms — no new unreviewed bridges found.`,
+    };
+  };
+
+  const handleOptimizeBrainMemory = async (): Promise<{ message: string; ok: boolean }> => {
+    let localSavedBytes = 0;
+    if (brain) {
+      const compacted = compactRiaBrain(brain);
+      localSavedBytes = compacted.savedBytes;
+      if (compacted.savedBytes > 0) {
+        const meta = await idbStore.saveModelVersion(compacted.brain, pictureSamples);
+        loadedBrainsRef.current.set(compacted.brain.version, compacted.brain);
+        setBrain(compacted.brain);
+        setDownloadedModels((prev) => [meta, ...prev.filter((m) => m.version !== meta.version)]);
+      }
+    }
+    const res = await authFetch('/api/brain/optimize', { method: 'POST' });
+    const data = (await res.json().catch(() => ({}))) as {
+      error?: string;
+      savedBytes?: number;
+      memory?: typeof serverMemory;
+    };
+    if (data.memory) setServerMemory(data.memory);
+    if (!res.ok) {
+      return { ok: false, message: data.error || 'Could not optimize server memory.' };
+    }
+    const totalSavedKb = ((Number(data.savedBytes || 0) + localSavedBytes) / 1024).toFixed(1);
+    return {
+      ok: true,
+      message: `Compacted weights and pruned low-frequency transitions (saved ${totalSavedKb} KB).`,
     };
   };
 
@@ -1639,7 +1688,7 @@ function WorkspaceApp() {
     if (decision === 'approve' && user && isAdmin) {
       await handleAddTrainingSample({
         kind: 'qa',
-        intent: 'self_reflection',
+        intent: insight.modality === 'image' ? 'visual_reflection' : 'self_reflection',
         prompt: insight.prompt,
         response: insight.response,
         source: 'admin',
@@ -2054,8 +2103,10 @@ function WorkspaceApp() {
               onTrainAndDeploy={handleTrainAndDeploy}
               onReviewQueueItem={handleReviewQueueItem}
               consolidationStatus={consolidationStatus}
+              serverMemory={serverMemory}
               onRefreshBrainStatus={handleRefreshBrainStatus}
               onRunConsolidation={handleRunConsolidation}
+              onOptimizeMemory={handleOptimizeBrainMemory}
               onDecideInsight={handleDecideInsight}
             />
           )}

@@ -111,8 +111,20 @@ interface BrainStudioViewProps {
     recentInsights: string[];
     pendingInsights: PendingInsightItem[];
   } | null;
+  serverMemory?: {
+    rssMb: number;
+    heapUsedMb: number;
+    renderLimitMb: number;
+    brainJsonBytes: number;
+    pictureBytes: number;
+    vocabSize: number;
+    ngramKeys: number;
+    trigramKeys: number;
+    dictionaryCount: number;
+  } | null;
   onRefreshBrainStatus?: () => Promise<void>;
   onRunConsolidation?: () => Promise<{ message: string; ok: boolean }>;
+  onOptimizeMemory?: () => Promise<{ message: string; ok: boolean }>;
   onDecideInsight?: (insight: PendingInsightItem, decision: 'approve' | 'reject') => Promise<void>;
 }
 
@@ -196,8 +208,10 @@ export function BrainStudioView({
   onTrainAndDeploy,
   onReviewQueueItem,
   consolidationStatus,
+  serverMemory,
   onRefreshBrainStatus,
   onRunConsolidation,
+  onOptimizeMemory,
   onDecideInsight,
 }: BrainStudioViewProps) {
   const [subTab, setSubTab] = useState<'platform' | 'overview' | 'corpus' | 'pictures' | 'queue'>(
@@ -206,6 +220,8 @@ export function BrainStudioView({
   const [consolidating, setConsolidating] = useState(false);
   const [consolidationNotice, setConsolidationNotice] = useState<string | null>(null);
   const [decidingInsightId, setDecidingInsightId] = useState<string | null>(null);
+  const [optimizing, setOptimizing] = useState(false);
+  const [optimizeNotice, setOptimizeNotice] = useState<string | null>(null);
 
   useEffect(() => {
     if (isAdmin && onRefreshBrainStatus) {
@@ -742,6 +758,7 @@ export function BrainStudioView({
           </div>
           <div className="text-[11px] text-slate-500 tabular-nums">
             {(manifest?.parameterCount ?? brain?.trainingStats.parameterCount ?? 0).toLocaleString()} params
+            {brain?.dictionary ? ` · ${Object.keys(brain.dictionary).length} dict` : ''}
           </div>
         </div>
         <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-1">
@@ -1080,7 +1097,18 @@ export function BrainStudioView({
                 {consolidationStatus.pendingInsights.map((insight) => (
                   <div key={insight.id} className="p-5 space-y-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <span className="font-medium text-blue-600 dark:text-blue-400">{insight.label}</span>
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`font-medium px-1.5 py-0.5 rounded text-[11px] ${
+                            insight.modality === 'image'
+                              ? 'bg-violet-100 text-violet-700 dark:bg-violet-950/70 dark:text-violet-300'
+                              : 'bg-blue-100 text-blue-700 dark:bg-blue-950/70 dark:text-blue-300'
+                          }`}
+                        >
+                          {insight.modality === 'image' ? 'Image' : 'Text'}
+                        </span>
+                        <span className="font-medium text-blue-600 dark:text-blue-400">{insight.label}</span>
+                      </div>
                       <span className="text-slate-500 font-mono">
                         shared: {insight.sharedTopics.join(', ')}
                       </span>
@@ -1317,6 +1345,128 @@ export function BrainStudioView({
               </div>
             </div>
           </div>
+
+          {/* Memory & 512 MB RAM Optimizer (Render Free tier guardrail) */}
+          {(() => {
+            const limitMb = serverMemory?.renderLimitMb ?? 512;
+            const rssMb = serverMemory?.rssMb ?? 0;
+            const ramPct = serverMemory ? Math.min(100, Math.round((rssMb / limitMb) * 100)) : 0;
+            const barClass =
+              ramPct >= 80 ? 'bg-rose-500' : ramPct >= 60 ? 'bg-amber-500' : 'bg-emerald-500';
+            const dictCount = serverMemory?.dictionaryCount ?? (brain?.dictionary ? Object.keys(brain.dictionary).length : 0);
+            return (
+              <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                      Memory &amp; 512 MB RAM optimizer
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Monitor live server memory and compact low-frequency n-gram transitions so ria stays safely under Render Free&apos;s 512 MB RAM limit.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {onRefreshBrainStatus && (
+                      <button
+                        type="button"
+                        onClick={() => onRefreshBrainStatus().catch(() => {})}
+                        className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 hover:border-blue-500 whitespace-nowrap"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        Refresh RAM
+                      </button>
+                    )}
+                    {onOptimizeMemory && (
+                      <button
+                        type="button"
+                        disabled={optimizing}
+                        onClick={async () => {
+                          setOptimizing(true);
+                          setOptimizeNotice(null);
+                          try {
+                            const out = await onOptimizeMemory();
+                            setOptimizeNotice(out.message);
+                          } catch (err) {
+                            setOptimizeNotice(err instanceof Error ? err.message : 'Memory optimization failed.');
+                          } finally {
+                            setOptimizing(false);
+                          }
+                        }}
+                        className="h-8 px-3.5 inline-flex items-center gap-1.5 text-xs font-medium bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg disabled:opacity-50 whitespace-nowrap"
+                      >
+                        {optimizing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                        Prune &amp; compact weights
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs tabular-nums">
+                    <span className="text-slate-600 dark:text-slate-400">
+                      Server RSS memory vs Render Free limit
+                    </span>
+                    <span className="font-medium text-slate-900 dark:text-white">
+                      {serverMemory ? `${rssMb.toFixed(1)} MB / ${limitMb} MB (${ramPct}%)` : 'Click Refresh RAM to read'}
+                    </span>
+                  </div>
+                  <div className="h-2.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                    <div
+                      className={`h-full transition-all ${barClass}`}
+                      style={{ width: `${Math.max(serverMemory ? 2 : 0, ramPct)}%` }}
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs tabular-nums">
+                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-100 dark:border-slate-800">
+                    <div className="text-slate-500">Heap used</div>
+                    <div className="font-semibold text-slate-900 dark:text-white mt-0.5">
+                      {serverMemory ? `${serverMemory.heapUsedMb.toFixed(1)} MB` : '—'}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-100 dark:border-slate-800">
+                    <div className="text-slate-500">Brain JSON</div>
+                    <div className="font-semibold text-slate-900 dark:text-white mt-0.5">
+                      {formatBytes(serverMemory?.brainJsonBytes || storageStats.jsonBytes)}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-100 dark:border-slate-800">
+                    <div className="text-slate-500">Pictures</div>
+                    <div className="font-semibold text-slate-900 dark:text-white mt-0.5">
+                      {formatBytes(serverMemory?.pictureBytes || 0)}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-100 dark:border-slate-800">
+                    <div className="text-slate-500">Dictionary</div>
+                    <div className="font-semibold text-slate-900 dark:text-white mt-0.5">
+                      {dictCount.toLocaleString()} words
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-100 dark:border-slate-800">
+                    <div className="text-slate-500">Vocabulary</div>
+                    <div className="font-semibold text-slate-900 dark:text-white mt-0.5">
+                      {(serverMemory?.vocabSize ?? brain?.vocab.length ?? 0).toLocaleString()}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-100 dark:border-slate-800">
+                    <div className="text-slate-500">Transitions</div>
+                    <div className="font-semibold text-slate-900 dark:text-white mt-0.5">
+                      {serverMemory
+                        ? `${serverMemory.ngramKeys} / ${serverMemory.trigramKeys}`
+                        : `${brain ? Object.keys(brain.ngrams).length : 0} / ${brain?.trigrams ? Object.keys(brain.trigrams).length : 0}`}
+                    </div>
+                  </div>
+                </div>
+
+                {optimizeNotice && (
+                  <div className="px-3 py-2 text-xs rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300">
+                    {optimizeNotice}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
         </div>
       )}
 

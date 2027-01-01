@@ -976,6 +976,7 @@ interface ServerBrainSnapshot {
   vocab?: string[];
   ngrams?: Record<string, Array<[string, number]>>;
   trigrams?: Record<string, Array<[string, number]>>;
+  dictionary?: Record<string, string>;
   knowledge: Array<{ intent: string; prompt: string; response: string }>;
   updatedAt: number;
 }
@@ -1026,6 +1027,7 @@ function runServerConsolidation(maxNewBridges = 3) {
   const result = consolidateBrainSnapshot(serverBrain, {
     maxNewBridges,
     existingInsightPrompts,
+    pictures: serverPictures,
   });
   consolidationState.cycles += 1;
   consolidationState.lastRunAt = Date.now();
@@ -1157,12 +1159,32 @@ async function fetchHuggingFaceWeights(weightsUrl: string): Promise<string | nul
   return null;
 }
 
+function sanitizeDictionaryPayload(
+  raw: unknown,
+  maxEntries = 220
+): Record<string, string> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (count >= maxEntries) break;
+    const key = String(k || '').toLowerCase().trim().slice(0, 64);
+    const val = String(v || '').trim().slice(0, 420);
+    if (key.length >= 2 && val.length >= 6) {
+      out[key] = val;
+      count += 1;
+    }
+  }
+  return out;
+}
+
 function hydrateServerBrainPayload(
   version: string,
   assembled: {
     vocab?: string[];
     ngrams?: Record<string, Array<[string, number]>>;
     trigrams?: Record<string, Array<[string, number]>>;
+    dictionary?: Record<string, string>;
     knowledge?: Array<{ intent?: string; prompt?: string; response?: string }>;
   }
 ): ServerBrainSnapshot | null {
@@ -1172,6 +1194,7 @@ function hydrateServerBrainPayload(
     vocab: Array.isArray(assembled.vocab) ? assembled.vocab.slice(0, 2200) : [],
     ngrams: assembled.ngrams && typeof assembled.ngrams === 'object' ? assembled.ngrams : {},
     trigrams: assembled.trigrams && typeof assembled.trigrams === 'object' ? assembled.trigrams : {},
+    dictionary: sanitizeDictionaryPayload(assembled.dictionary, 220),
     knowledge: assembled.knowledge.slice(0, 380).map((k) => ({
       intent: String(k.intent || 'general').slice(0, 64),
       prompt: String(k.prompt || '').slice(0, 600),
@@ -1179,6 +1202,46 @@ function hydrateServerBrainPayload(
     })),
     updatedAt: Date.now(),
   };
+}
+
+function computeServerMemoryStats() {
+  const mem = process.memoryUsage();
+  const brainJsonBytes = serverBrain ? Buffer.byteLength(JSON.stringify(serverBrain), 'utf8') : 0;
+  const pictureBytes = serverPictures.length > 0 ? Buffer.byteLength(JSON.stringify(serverPictures), 'utf8') : 0;
+  return {
+    rssMb: Number((mem.rss / (1024 * 1024)).toFixed(1)),
+    heapUsedMb: Number((mem.heapUsed / (1024 * 1024)).toFixed(1)),
+    renderLimitMb: 512,
+    brainJsonBytes,
+    pictureBytes,
+    vocabSize: serverBrain?.vocab?.length || 0,
+    ngramKeys: serverBrain?.ngrams ? Object.keys(serverBrain.ngrams).length : 0,
+    trigramKeys: serverBrain?.trigrams ? Object.keys(serverBrain.trigrams).length : 0,
+    dictionaryCount: serverBrain?.dictionary ? Object.keys(serverBrain.dictionary).length : 0,
+  };
+}
+
+function pruneServerNgramTable(
+  table: Record<string, Array<[string, number]>> | undefined,
+  maxKeys: number,
+  maxEdgesPerKey: number
+): Record<string, Array<[string, number]>> {
+  if (!table) return {};
+  const entries = Object.entries(table)
+    .map(([k, list]) => {
+      const trimmed = list
+        .filter(([, cnt]) => cnt >= 1)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, maxEdgesPerKey);
+      const total = trimmed.reduce((s, [, cnt]) => s + cnt, 0);
+      return { k, trimmed, total };
+    })
+    .filter((e) => e.trimmed.length > 0)
+    .sort((a, b) => b.total - a.total)
+    .slice(0, maxKeys);
+  const out: Record<string, Array<[string, number]>> = {};
+  for (const e of entries) out[e.k] = e.trimmed;
+  return out;
 }
 
 // Auto-hydrate published Cloud Brain from Hugging Face Hub or Firestore after Render cold starts / redeploys
@@ -1211,6 +1274,7 @@ async function ensureServerBrain(): Promise<ServerBrainSnapshot | null> {
               vocab?: string[];
               ngrams?: Record<string, Array<[string, number]>>;
               trigrams?: Record<string, Array<[string, number]>>;
+              dictionary?: Record<string, string>;
               knowledge?: Array<{ intent?: string; prompt?: string; response?: string }>;
             };
             const hydrated = hydrateServerBrainPayload(version, parsed);
@@ -1246,6 +1310,7 @@ async function ensureServerBrain(): Promise<ServerBrainSnapshot | null> {
         vocab?: string[];
         ngrams?: Record<string, Array<[string, number]>>;
         trigrams?: Record<string, Array<[string, number]>>;
+        dictionary?: Record<string, string>;
         knowledge?: Array<{ intent?: string; prompt?: string; response?: string }>;
       };
       const hydrated = hydrateServerBrainPayload(version, assembled);
@@ -1358,6 +1423,7 @@ app.post('/api/brain/sync', async (req: Request, res: Response) => {
     vocab?: string[];
     ngrams?: Record<string, Array<[string, number]>>;
     trigrams?: Record<string, Array<[string, number]>>;
+    dictionary?: Record<string, string>;
     knowledge?: Array<{ intent?: string; prompt?: string; response?: string }>;
   };
   if (!body || typeof body.version !== 'string' || !Array.isArray(body.knowledge)) {
@@ -1407,6 +1473,39 @@ app.get('/api/brain/status', async (req: Request, res: Response) => {
     pictureCount: serverPictures.length,
     pendingInsightCount: consolidationState.pendingInsights.length,
     consolidation: serializeConsolidationState(admin),
+    ...(admin ? { memory: computeServerMemoryStats() } : {}),
+  });
+});
+
+// Admin-only RAM footprint optimizer for smooth 512 MB Render deployments
+app.post('/api/brain/optimize', async (req: Request, res: Response) => {
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
+  await Promise.all([ensureServerBrain(), ensureServerPictures()]);
+  if (!serverBrain) {
+    res.status(409).json({ error: 'No published brain loaded to optimize yet.' });
+    return;
+  }
+  const beforeBytes = Buffer.byteLength(JSON.stringify(serverBrain), 'utf8');
+  serverBrain.vocab = Array.isArray(serverBrain.vocab) ? serverBrain.vocab.slice(0, 1200) : [];
+  serverBrain.ngrams = pruneServerNgramTable(serverBrain.ngrams, 900, 5);
+  serverBrain.trigrams = pruneServerNgramTable(serverBrain.trigrams, 750, 5);
+  serverBrain.dictionary = sanitizeDictionaryPayload(serverBrain.dictionary, 140);
+  serverBrain.updatedAt = Date.now();
+  const afterBytes = Buffer.byteLength(JSON.stringify(serverBrain), 'utf8');
+  if (typeof globalThis.gc === 'function') {
+    try {
+      globalThis.gc();
+    } catch {
+      // Optional manual GC if started with --expose-gc
+    }
+  }
+  res.json({
+    ok: true,
+    beforeBytes,
+    afterBytes,
+    savedBytes: Math.max(0, beforeBytes - afterBytes),
+    memory: computeServerMemoryStats(),
   });
 });
 
@@ -1414,7 +1513,7 @@ app.get('/api/brain/status', async (req: Request, res: Response) => {
 app.post('/api/brain/consolidate', async (req: Request, res: Response) => {
   const admin = await requireAdmin(req, res);
   if (!admin) return;
-  await ensureServerBrain();
+  await Promise.all([ensureServerBrain(), ensureServerPictures()]);
   if (!serverBrain || serverBrain.knowledge.length < 2) {
     res.status(409).json({ error: 'No published brain loaded to consolidate yet.' });
     return;
@@ -1432,6 +1531,7 @@ app.post('/api/brain/consolidate', async (req: Request, res: Response) => {
     ok: true,
     result,
     consolidation: serializeConsolidationState(true),
+    memory: computeServerMemoryStats(),
   });
 });
 
@@ -1463,7 +1563,7 @@ app.post('/api/brain/consolidate/decision', async (req: Request, res: Response) 
       );
       if (!exists) {
         serverBrain.knowledge.push({
-          intent: 'self_reflection',
+          intent: insight.modality === 'image' ? 'visual_reflection' : 'self_reflection',
           prompt: insight.prompt,
           response: insight.response,
         });
