@@ -263,6 +263,19 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidRiaDictionary(data) {
+      return data.keys().hasAll(['ownerId', 'entries', 'synonyms', 'isPublic', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'entries', 'synonyms', 'isPublic', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.entries is map
+        && data.entries.size() <= 500
+        && data.synonyms is map
+        && data.synonyms.size() <= 200
+        && data.isPublic is bool
+        && data.updatedAt is timestamp;
+    }
+
     // 0. Explicitly block client reads/writes to /admins (Admin identity is strictly the 2 verified emails above)
     match /admins/{adminId} {
       allow read, write: if false;
@@ -575,6 +588,17 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'tags', 'svg', 'css', 'description', 'isPublic', 'updatedAt']);
       allow delete: if isAdmin() && isValidId(picId);
+    }
+
+    // 13. Admin-curated global dictionary & synonym weights (Public read, ADMIN-ONLY write)
+    match /riaDictionary/{dictId} {
+      allow get: if isValidId(dictId) && (existing().isPublic == true || isAdmin());
+      allow list: if existing().isPublic == true || isAdmin();
+      allow create, update: if isAdmin()
+        && isValidId(dictId)
+        && isValidRiaDictionary(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(dictId);
     }
   }
 }

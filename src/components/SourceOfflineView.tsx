@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
   Check,
@@ -15,9 +15,13 @@ import {
   downloadOfflineHtml,
   downloadRiaSourceZip,
   getOpenSourceManifest,
+  triggerDownload,
   type ExportResult,
 } from '../lib/sourceExporter';
-import type { RiaBrainWeights } from '../lib/riaBrain';
+import {
+  buildHuggingFaceInt8Package,
+  type RiaBrainWeights,
+} from '../lib/riaBrain';
 import { idbStore } from '../lib/indexedDb';
 import { initRiaWasm } from '../lib/riaLocalEngine';
 import type {
@@ -37,6 +41,8 @@ interface SourceOfflineViewProps {
   activeLocalVersion: string | null;
   activeBrain?: RiaBrainWeights | null;
   onLoadLocalModel?: (version: string) => Promise<RiaBrainWeights | null>;
+  onEnsureExportableBrain?: (targetVersion?: string) => Promise<RiaBrainWeights | null>;
+  onEnsureLatestOfflineWeights?: () => Promise<RiaBrainWeights | null>;
   onDownloadModel: (manifest: RiaBrainManifest) => Promise<void>;
   onDeleteDownloadedModel: (version: string) => Promise<void>;
   onSelectModelForChat: (version: string) => Promise<void>;
@@ -60,28 +66,49 @@ export function SourceOfflineView({
   activeLocalVersion,
   activeBrain,
   onLoadLocalModel,
+  onEnsureExportableBrain,
+  onEnsureLatestOfflineWeights,
   onDownloadModel,
   onDeleteDownloadedModel,
   onSelectModelForChat,
   onPublishRelease,
 }: SourceOfflineViewProps) {
-  const manifest = getOpenSourceManifest(activeBrain);
+  const effectiveDisplayVersion = latestCloudVersion || availableModels[0]?.version || undefined;
+  const manifest = getOpenSourceManifest(activeBrain, effectiveDisplayVersion);
   const [selectedPath, setSelectedPath] = useState(manifest[0].path);
   const [wasmReady, setWasmReady] = useState<boolean | null>(null);
   const [idbBytes, setIdbBytes] = useState<number>(0);
-  const [version, setVersion] = useState('1.0.0');
-  const [notes, setNotes] = useState('Initial MIT release with browser WASM memory, IndexedDB persistence, API keys, and Paystack billing.');
+  const [version, setVersion] = useState(() => effectiveDisplayVersion || '1.0.0');
+  const [notes, setNotes] = useState('Open-source ria release with Cloud Brain sync, WASM + IndexedDB offline runtime, API keys, and Paystack billing.');
   const [publishing, setPublishing] = useState(false);
   const [downloadingVer, setDownloadingVer] = useState<string | null>(null);
   const [modelNotice, setModelNotice] = useState<string | null>(null);
-  const [exportBusy, setExportBusy] = useState<'html' | 'zip' | null>(null);
+  const [exportBusy, setExportBusy] = useState<'html' | 'zip' | 'weights' | 'int8' | null>(null);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
   const [lastExport, setLastExport] = useState<ExportResult | null>(null);
   const [tutorialTab, setTutorialTab] = useState<'node' | 'python' | 'android' | 'ios' | 'desktop' | 'flutter' | 'iframe'>('node');
   const [copiedTutorial, setCopiedTutorial] = useState<string | null>(null);
 
+  const [publishNotice, setPublishNotice] = useState<string | null>(null);
+  const hasEditedVersionRef = useRef(false);
+
+  useEffect(() => {
+    if (latestCloudVersion && !hasEditedVersionRef.current) {
+      setVersion(latestCloudVersion);
+    }
+  }, [latestCloudVersion]);
+
   const resolveWeightsForExport = async (): Promise<RiaBrainWeights | null> => {
     const allowedSet = new Set(availableModels.filter((m) => m.offlineDownloadable).map((m) => m.version));
+    if (isAdmin) {
+      if (activeBrain && (!effectiveDisplayVersion || activeBrain.version === effectiveDisplayVersion)) {
+        return activeBrain;
+      }
+      if (onEnsureExportableBrain) {
+        const cloudWeights = await onEnsureExportableBrain(effectiveDisplayVersion);
+        if (cloudWeights) return cloudWeights;
+      }
+    }
     if (activeBrain && (isAdmin || allowedSet.has(activeBrain.version))) return activeBrain;
     if (onLoadLocalModel) {
       const targetVer =
@@ -92,6 +119,10 @@ export function SourceOfflineView({
         if (loaded) return loaded;
       }
     }
+    if (onEnsureLatestOfflineWeights) {
+      const offlineAllowed = await onEnsureLatestOfflineWeights();
+      if (offlineAllowed) return offlineAllowed;
+    }
     return null;
   };
 
@@ -100,9 +131,9 @@ export function SourceOfflineView({
     setExportNotice(null);
     try {
       const w = await resolveWeightsForExport();
-      const res = downloadOfflineHtml(w);
+      const res = downloadOfflineHtml(w, w?.version || effectiveDisplayVersion);
       setLastExport(res);
-      setExportNotice(`Prepared ${res.filename} (${formatBytes(res.sizeBytes)}) with embedded ria-core v${res.version} weights.`);
+      setExportNotice(`Prepared ${res.filename} (${formatBytes(res.sizeBytes)}) with embedded ria-core v${res.weightsVersion || res.version} weights.`);
     } catch (err) {
       setExportNotice(err instanceof Error ? err.message : 'Failed to generate offline HTML.');
     } finally {
@@ -115,13 +146,50 @@ export function SourceOfflineView({
     setExportNotice(null);
     try {
       const w = await resolveWeightsForExport();
-      const res = await downloadRiaSourceZip(w);
+      const res = await downloadRiaSourceZip(w, effectiveDisplayVersion);
       setLastExport(res);
+      const weightsDesc =
+        res.weightsVersion && res.weightsVersion !== res.version
+          ? `starter/approved v${res.weightsVersion} weights`
+          : `ria-core v${res.weightsVersion || res.version} weights`;
       setExportNotice(
-        `Prepared ${res.filename} (${formatBytes(res.sizeBytes)}, ${res.fileCount || 7} files incl. weights & standalone HTML).`
+        `Prepared ${res.filename} (${formatBytes(res.sizeBytes)}, ${res.fileCount || 7} files incl. ${weightsDesc} & standalone HTML).`
       );
     } catch (err) {
       setExportNotice(err instanceof Error ? err.message : 'Failed to generate source ZIP.');
+    } finally {
+      setExportBusy(null);
+    }
+  };
+
+  const handleAdminExportWeights = async (format: 'weights' | 'int8') => {
+    if (!isAdmin) return;
+    setExportBusy(format);
+    setExportNotice(null);
+    try {
+      const w = onEnsureExportableBrain
+        ? await onEnsureExportableBrain(effectiveDisplayVersion)
+        : await resolveWeightsForExport();
+      if (!w) {
+        setExportNotice('No published Cloud Brain weights found to export yet.');
+        return;
+      }
+      if (format === 'weights') {
+        const json = JSON.stringify(w, null, 2);
+        const blob = new Blob([json], { type: 'application/json' });
+        const filename = `ria-core-v${w.version}-weights.json`;
+        const url = triggerDownload(blob, filename);
+        setLastExport({ url, filename, sizeBytes: blob.size, version: w.version, weightsVersion: w.version });
+        setExportNotice(`Admin exported ${filename} (${formatBytes(blob.size)}) for Hugging Face deployment.`);
+      } else {
+        const pkg = buildHuggingFaceInt8Package(w);
+        const blob = new Blob([pkg.json], { type: 'application/json' });
+        const url = triggerDownload(blob, pkg.filename);
+        setLastExport({ url, filename: pkg.filename, sizeBytes: blob.size, version: w.version, weightsVersion: w.version });
+        setExportNotice(`Admin exported quantized ${pkg.filename} (${formatBytes(blob.size)}) for Hugging Face Hub.`);
+      }
+    } catch (err) {
+      setExportNotice(err instanceof Error ? err.message : 'Failed to export weights.');
     } finally {
       setExportBusy(null);
     }
@@ -347,8 +415,12 @@ class _RiaScreenState extends State<RiaScreen> {
   const handlePublish = async () => {
     if (!version.trim() || !notes.trim()) return;
     setPublishing(true);
+    setPublishNotice(null);
     try {
       await onPublishRelease(notes.trim(), version.trim());
+      setPublishNotice(`Published release manifest v${version.trim()} to Firestore.`);
+    } catch (err) {
+      setPublishNotice(err instanceof Error ? err.message : 'Failed to publish release manifest.');
     } finally {
       setPublishing(false);
     }
@@ -366,6 +438,30 @@ class _RiaScreenState extends State<RiaScreen> {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          {isAdmin && (
+            <>
+              <button
+                type="button"
+                disabled={exportBusy !== null}
+                onClick={() => handleAdminExportWeights('weights')}
+                className="h-9 px-3.5 inline-flex items-center gap-1.5 text-xs font-medium bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 hover:border-blue-500 rounded-lg text-slate-800 dark:text-slate-100 whitespace-nowrap disabled:opacity-60"
+                title="Admin only: export full Cloud Brain weights JSON for Hugging Face"
+              >
+                {exportBusy === 'weights' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                {exportBusy === 'weights' ? 'Exporting...' : `Export weights${effectiveDisplayVersion ? ` (v${effectiveDisplayVersion})` : ''}`}
+              </button>
+              <button
+                type="button"
+                disabled={exportBusy !== null}
+                onClick={() => handleAdminExportWeights('int8')}
+                className="h-9 px-3.5 inline-flex items-center gap-1.5 text-xs font-medium bg-white dark:bg-[#111827] border border-blue-200 dark:border-blue-800 hover:border-blue-500 rounded-lg text-blue-700 dark:text-blue-300 whitespace-nowrap disabled:opacity-60"
+                title="Admin only: export Int8 quantized weights package for Hugging Face"
+              >
+                {exportBusy === 'int8' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                {exportBusy === 'int8' ? 'Quantizing...' : 'Export Int8 HF'}
+              </button>
+            </>
+          )}
           <button
             type="button"
             disabled={exportBusy !== null}
@@ -382,7 +478,7 @@ class _RiaScreenState extends State<RiaScreen> {
             className="h-9 px-4 inline-flex items-center gap-1.5 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg whitespace-nowrap disabled:opacity-60"
           >
             {exportBusy === 'zip' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
-            {exportBusy === 'zip' ? 'Building ZIP...' : 'Download source ZIP'}
+            {exportBusy === 'zip' ? 'Building ZIP...' : `Download source ZIP${effectiveDisplayVersion ? ` (v${effectiveDisplayVersion})` : ''}`}
           </button>
         </div>
       </div>
@@ -482,7 +578,14 @@ class _RiaScreenState extends State<RiaScreen> {
                       <>
                         <button
                           type="button"
-                          onClick={() => onSelectModelForChat(ver)}
+                          onClick={async () => {
+                            setModelNotice(null);
+                            try {
+                              await onSelectModelForChat(ver);
+                            } catch (err) {
+                              setModelNotice(err instanceof Error ? err.message : `Failed to switch to v${ver}.`);
+                            }
+                          }}
                           className={`h-8 px-3 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
                             isActive
                               ? 'bg-emerald-600 text-white'
@@ -493,7 +596,14 @@ class _RiaScreenState extends State<RiaScreen> {
                         </button>
                         <button
                           type="button"
-                          onClick={() => onDeleteDownloadedModel(ver)}
+                          onClick={async () => {
+                            setModelNotice(null);
+                            try {
+                              await onDeleteDownloadedModel(ver);
+                            } catch (err) {
+                              setModelNotice(err instanceof Error ? err.message : `Failed to delete v${ver}.`);
+                            }
+                          }}
                           className="h-8 px-2.5 text-xs border border-slate-200 dark:border-slate-700 rounded-md text-slate-600 dark:text-slate-300 hover:text-rose-500 hover:border-rose-300 transition-colors"
                           title="Delete from IndexedDB"
                         >
@@ -600,10 +710,18 @@ class _RiaScreenState extends State<RiaScreen> {
             {publishing ? 'Publishing...' : isAdmin ? 'Publish release' : 'Admin only'}
           </button>
         </div>
+        {publishNotice && (
+          <div className="px-3.5 py-2 text-xs rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-blue-800 dark:text-blue-200">
+            {publishNotice}
+          </div>
+        )}
         <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
           <input
             value={version}
-            onChange={(e) => setVersion(e.target.value)}
+            onChange={(e) => {
+              hasEditedVersionRef.current = true;
+              setVersion(e.target.value);
+            }}
             placeholder="1.0.0"
             className="h-9 px-3 text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
           />

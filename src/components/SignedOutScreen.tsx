@@ -1,5 +1,7 @@
 import { useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, HardDrive, KeyRound, ShieldCheck } from 'lucide-react';
+import riaHeroCard from '../assets/images/ria_hero_card_1798669365983.jpg';
+import riaBrandIcon from '../assets/images/ria_brand_icon_1798669366030.jpg';
 
 interface SignedOutScreenProps {
   onOpenAuth: (mode: 'signin' | 'signup') => void;
@@ -15,7 +17,7 @@ const SHOWCASE_SLIDES: Array<{
   {
     title: 'ria Workspace',
     caption: 'Model screenshot slot 1 — ready for your cropped preview',
-    image: '/src/assets/images/ria_hero_card_1798669365983.jpg',
+    image: riaHeroCard,
     alt: 'Frosted optical glass layers representing ria neural architecture',
   },
   {
@@ -85,7 +87,7 @@ export function SignedOutScreen({ onOpenAuth, onContinueOffline }: SignedOutScre
           <div className="lg:col-span-6 flex flex-col justify-center gap-6">
             <div className="flex items-center gap-3">
               <img
-                src="/src/assets/images/ria_brand_icon_1798669366030.jpg"
+                src={riaBrandIcon}
                 alt="ria brand icon"
                 referrerPolicy="no-referrer"
                 className="w-10 h-10 rounded-lg object-cover border border-slate-200 dark:border-slate-700"

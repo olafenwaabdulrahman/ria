@@ -16,6 +16,7 @@ export interface ExportResult {
   filename: string;
   sizeBytes: number;
   version: string;
+  weightsVersion?: string;
   fileCount?: number;
 }
 
@@ -83,8 +84,12 @@ function serializeWeightsForHtml(weights: RiaBrainWeights): string {
     .replace(/\u2029/g, '\\u2029');
 }
 
-export function getOpenSourceManifest(weights?: RiaBrainWeights | null): SourceFileEntry[] {
+export function getOpenSourceManifest(
+  weights?: RiaBrainWeights | null,
+  displayVersion?: string
+): SourceFileEntry[] {
   const activeWeights = buildCompactWeightsPayload(getEmbeddedWeights(weights));
+  const effectiveVersion = (displayVersion && displayVersion.trim()) || activeWeights.version;
   const weightsFilename = `weights/ria-core-v${activeWeights.version}-weights.json`;
 
   return [
@@ -94,7 +99,8 @@ export function getOpenSourceManifest(weights?: RiaBrainWeights | null): SourceF
       content: `# ria — Open-Source Browser & Cloud LLM Workspace
 
 License: MIT
-Bundled Model: ria-core v${activeWeights.version} (${activeWeights.trainingStats.parameterCount.toLocaleString()} params, ${activeWeights.knowledge.length} trained entries, ${Object.keys(activeWeights.dictionary || {}).length} dictionary terms)
+Release Version: v${effectiveVersion}
+Bundled Weights: ria-core v${activeWeights.version} (${activeWeights.trainingStats.parameterCount.toLocaleString()} params, ${activeWeights.knowledge.length} trained entries, ${Object.keys(activeWeights.dictionary || {}).length} dictionary terms)
 
 ## Features
 - Dual runtime: Cloud Brain API (\`/api/brain/chat\`) and 100% browser-native Offline WebAssembly + IndexedDB engine.
@@ -675,9 +681,13 @@ export function getStandaloneOfflineHtml(weights?: RiaBrainWeights | null): stri
 </html>`;
 }
 
-export async function downloadRiaSourceZip(weights?: RiaBrainWeights | null): Promise<ExportResult> {
+export async function downloadRiaSourceZip(
+  weights?: RiaBrainWeights | null,
+  displayVersion?: string
+): Promise<ExportResult> {
   const activeWeights = buildCompactWeightsPayload(getEmbeddedWeights(weights));
-  const files = getOpenSourceManifest(activeWeights);
+  const effectiveVersion = (displayVersion && displayVersion.trim()) || activeWeights.version;
+  const files = getOpenSourceManifest(activeWeights, effectiveVersion);
   const zip = new JSZip();
   for (const f of files) {
     zip.file(f.path, f.content);
@@ -688,28 +698,34 @@ export async function downloadRiaSourceZip(weights?: RiaBrainWeights | null): Pr
     compression: 'STORE',
     mimeType: 'application/zip',
   });
-  const filename = `ria-open-source-v${activeWeights.version}.zip`;
+  const filename = `ria-open-source-v${effectiveVersion}.zip`;
   const url = triggerDownload(blob, filename);
   return {
     url,
     filename,
     sizeBytes: blob.size,
-    version: activeWeights.version,
+    version: effectiveVersion,
+    weightsVersion: activeWeights.version,
     fileCount: files.length,
   };
 }
 
-export function downloadOfflineHtml(weights?: RiaBrainWeights | null): ExportResult {
+export function downloadOfflineHtml(
+  weights?: RiaBrainWeights | null,
+  displayVersion?: string
+): ExportResult {
   const activeWeights = buildCompactWeightsPayload(getEmbeddedWeights(weights));
+  const effectiveVersion = (displayVersion && displayVersion.trim()) || activeWeights.version;
   const html = getStandaloneOfflineHtml(activeWeights);
   const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
-  const filename = 'ria-offline-standalone.html';
+  const filename = `ria-offline-v${effectiveVersion}.html`;
   const url = triggerDownload(blob, filename);
   return {
     url,
     filename,
     sizeBytes: blob.size,
-    version: activeWeights.version,
+    version: effectiveVersion,
+    weightsVersion: activeWeights.version,
   };
 }
 

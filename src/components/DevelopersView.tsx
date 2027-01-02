@@ -49,6 +49,7 @@ export function DevelopersView({
   const [createdSecret, setCreatedSecret] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+  const [keyNotice, setKeyNotice] = useState<string | null>(null);
 
   // Sandbox state
   const [sandboxKey, setSandboxKey] = useState('');
@@ -74,6 +75,7 @@ export function DevelopersView({
     e.preventDefault();
     if (!name.trim()) return;
     setCreating(true);
+    setKeyNotice(null);
     try {
       const secret = await onCreateKey({
         name: name.trim(),
@@ -86,6 +88,8 @@ export function DevelopersView({
         setSandboxKey(secret);
       }
       setName('');
+    } catch (err) {
+      setKeyNotice(err instanceof Error ? err.message : 'Unable to create API key.');
     } finally {
       setCreating(false);
     }
@@ -301,6 +305,12 @@ console.log(data.choices[0].message.content);`;
             </div>
           </form>
 
+          {keyNotice && (
+            <div className="px-4 py-3 text-xs text-rose-800 dark:text-rose-200 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-xl">
+              {keyNotice}
+            </div>
+          )}
+
           {createdSecret && (
             <div className="bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 rounded-xl p-4 space-y-2">
               <div className="flex items-center justify-between gap-3">
@@ -392,12 +402,17 @@ console.log(data.choices[0].message.content);`;
                           <button
                             type="button"
                             onClick={async () => {
-                              await onUpdateKeyLimits(k, {
-                                rpmLimit: editRpm,
-                                tpmLimit: editTpm,
-                                dailyTokenLimit: editDaily,
-                              });
-                              setEditingKeyId(null);
+                              setKeyNotice(null);
+                              try {
+                                await onUpdateKeyLimits(k, {
+                                  rpmLimit: editRpm,
+                                  tpmLimit: editTpm,
+                                  dailyTokenLimit: editDaily,
+                                });
+                                setEditingKeyId(null);
+                              } catch (err) {
+                                setKeyNotice(err instanceof Error ? err.message : 'Unable to update API key limits.');
+                              }
                             }}
                             className="text-blue-600 dark:text-blue-400 font-medium hover:underline"
                           >
@@ -420,7 +435,14 @@ console.log(data.choices[0].message.content);`;
                         {k.status === 'active' && (
                           <button
                             type="button"
-                            onClick={() => onRevokeKey(k)}
+                            onClick={async () => {
+                              setKeyNotice(null);
+                              try {
+                                await onRevokeKey(k);
+                              } catch (err) {
+                                setKeyNotice(err instanceof Error ? err.message : 'Unable to revoke API key.');
+                              }
+                            }}
                             className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400 hover:underline"
                           >
                             <Ban className="w-3 h-3" />

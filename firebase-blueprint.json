@@ -251,6 +251,19 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "keyPrefix", "rpmLimit", "tpmLimit", "dailyTokenLimit", "status", "createdAt", "updatedAt"]
+    },
+    "RiaDictionary": {
+      "title": "RiaDictionary",
+      "description": "Global Admin-curated dictionary definitions and synonym groups persisted in Firestore.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "entries": { "type": "object" },
+        "synonyms": { "type": "object" },
+        "isPublic": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "entries", "synonyms", "isPublic", "updatedAt"]
     }
   },
   "firestore": {
@@ -305,6 +318,10 @@
     "/riaPictureTraining/{picId}": {
       "schema": { "$ref": "#/entities/RiaPictureSample" },
       "description": "Dedicated picture and SVG training collection separate from model weight shards."
+    },
+    "/riaDictionary/{dictId}": {
+      "schema": { "$ref": "#/entities/RiaDictionary" },
+      "description": "Global Admin-curated dictionary definitions and synonym groups."
     },
     "/apiKeyLookup/{keyHash}": {
       "schema": { "$ref": "#/entities/ApiKeyLookup" },

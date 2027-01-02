@@ -4,6 +4,7 @@ import type { GeneratedFile, MemoryEntry } from '../lib/types';
 import { wasmSearchMemories } from '../lib/riaLocalEngine';
 import { estimateTokenCount } from '../lib/plans';
 import { triggerDownload } from '../lib/sourceExporter';
+import { generatedFileToBlob } from '../lib/fileExports';
 
 interface MemoryViewProps {
   memories: MemoryEntry[];
@@ -59,10 +60,13 @@ export function MemoryView({
     e.preventDefault();
     if (!title.trim() || !content.trim()) return;
     setSaving(true);
+    setCleanupNotice(null);
     try {
       await onAddMemory({ title: title.trim(), content: content.trim(), category, sourceType: 'manual' });
       setTitle('');
       setContent('');
+    } catch (err) {
+      setCleanupNotice(err instanceof Error ? err.message : 'Unable to save memory.');
     } finally {
       setSaving(false);
     }
@@ -71,14 +75,21 @@ export function MemoryView({
   const handleImportTextFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const text = await file.text();
-    await onAddMemory({
-      title: file.name.slice(0, 140),
-      content: text.slice(0, 18000),
-      category: 'document',
-      sourceType: 'file',
-    });
-    e.target.value = '';
+    setCleanupNotice(null);
+    try {
+      const text = await file.text();
+      await onAddMemory({
+        title: file.name.slice(0, 140),
+        content: text.slice(0, 18000),
+        category: 'document',
+        sourceType: 'file',
+      });
+      setCleanupNotice(`Imported "${file.name}" into memory.`);
+    } catch (err) {
+      setCleanupNotice(err instanceof Error ? err.message : 'Unable to import text file.');
+    } finally {
+      e.target.value = '';
+    }
   };
 
   const runVectorSearch = async (e: React.FormEvent) => {
@@ -161,8 +172,12 @@ export function MemoryView({
   const handleBulkDelete = async () => {
     const ids = Array.from(selectedIds);
     if (ids.length === 0) return;
-    await deleteIds(ids);
-    setCleanupNotice(`Deleted ${ids.length} selected memor${ids.length === 1 ? 'y' : 'ies'}.`);
+    try {
+      await deleteIds(ids);
+      setCleanupNotice(`Deleted ${ids.length} selected memor${ids.length === 1 ? 'y' : 'ies'}.`);
+    } catch (err) {
+      setCleanupNotice(err instanceof Error ? err.message : 'Failed to delete selected memories.');
+    }
   };
 
   const handleRemoveDuplicates = async () => {
@@ -170,8 +185,12 @@ export function MemoryView({
       setCleanupNotice('No duplicate memories found.');
       return;
     }
-    await deleteIds(duplicateIds);
-    setCleanupNotice(`Removed ${duplicateIds.length} duplicate entr${duplicateIds.length === 1 ? 'y' : 'ies'} (kept newest copy).`);
+    try {
+      await deleteIds(duplicateIds);
+      setCleanupNotice(`Removed ${duplicateIds.length} duplicate entr${duplicateIds.length === 1 ? 'y' : 'ies'} (kept newest copy).`);
+    } catch (err) {
+      setCleanupNotice(err instanceof Error ? err.message : 'Failed to remove duplicate memories.');
+    }
   };
 
   return (
@@ -381,7 +400,13 @@ export function MemoryView({
                   </div>
                   <button
                     type="button"
-                    onClick={() => onDeleteMemory(item.id)}
+                    onClick={async () => {
+                      try {
+                        await onDeleteMemory(item.id);
+                      } catch (err) {
+                        setCleanupNotice(err instanceof Error ? err.message : 'Failed to delete memory.');
+                      }
+                    }}
                     aria-label="Delete memory"
                     className="p-1.5 text-slate-400 hover:text-rose-500 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
                   >
@@ -425,7 +450,14 @@ export function MemoryView({
                     <td className="px-4 py-3 text-right whitespace-nowrap space-x-2">
                       <button
                         type="button"
-                        onClick={() => triggerDownload(new Blob([f.content], { type: f.mimeType }), f.name)}
+                        onClick={async () => {
+                          try {
+                            const blob = await generatedFileToBlob(f);
+                            triggerDownload(blob, f.name);
+                          } catch (err) {
+                            setCleanupNotice(err instanceof Error ? err.message : 'Failed to download file.');
+                          }
+                        }}
                         className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
                       >
                         <Download className="w-3.5 h-3.5" />
@@ -433,7 +465,13 @@ export function MemoryView({
                       </button>
                       <button
                         type="button"
-                        onClick={() => onDeleteFile(f.id)}
+                        onClick={async () => {
+                          try {
+                            await onDeleteFile(f.id);
+                          } catch (err) {
+                            setCleanupNotice(err instanceof Error ? err.message : 'Failed to delete file.');
+                          }
+                        }}
                         className="inline-flex items-center text-xs text-slate-400 hover:text-rose-500"
                       >
                         <Trash2 className="w-3.5 h-3.5" />

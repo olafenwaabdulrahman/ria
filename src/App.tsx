@@ -8,13 +8,13 @@ import {
   getDocs,
   limit,
   onSnapshot,
-  orderBy,
   query,
   serverTimestamp,
   setDoc,
   updateDoc,
   where,
 } from 'firebase/firestore';
+import riaBrandIcon from './assets/images/ria_brand_icon_1798669366030.jpg';
 import {
   BookOpen,
   Brain,
@@ -59,6 +59,7 @@ import { estimateTokenCount } from './lib/plans';
 import {
   STARTER_TRAINING_CORPUS,
   absorbUsageIntoLocalBrain,
+  buildHuggingFaceInt8Package,
   compactRiaBrain,
   isAdminEmail,
   reassembleBrainFromShards,
@@ -162,6 +163,17 @@ function WorkspaceApp() {
     }
     return {};
   });
+  const [huggingFaceStatus, setHuggingFaceStatus] = useState<{
+    configured: boolean;
+    autoSyncEnabled: boolean;
+    repoId: string;
+    repoUrl: string;
+    lastSyncedAt: number | null;
+    lastCommitUrl: string | null;
+    lastStatus: 'idle' | 'syncing' | 'synced' | 'error' | 'unconfigured';
+    lastError: string | null;
+    lastSummary: string | null;
+  } | null>(null);
 
   const authFetch = async (url: string, init: RequestInit = {}): Promise<Response> => {
     const headers = new Headers(init.headers);
@@ -516,6 +528,54 @@ function WorkspaceApp() {
     } catch (err) {
       console.warn('Picture training hydration notice:', err);
     }
+
+    try {
+      const dictSnap = await getDoc(doc(db, 'riaDictionary', 'global'));
+      if (dictSnap.exists()) {
+        const dd = dictSnap.data();
+        const cloudEntries: Record<string, string> = {};
+        if (dd.entries && typeof dd.entries === 'object' && !Array.isArray(dd.entries)) {
+          for (const [k, v] of Object.entries(dd.entries as Record<string, unknown>)) {
+            if (typeof v === 'string' && v.trim()) {
+              cloudEntries[k.toLowerCase().trim()] = v.trim();
+            }
+          }
+        }
+        const cloudSyn: Record<string, string[]> = {};
+        if (dd.synonyms && typeof dd.synonyms === 'object' && !Array.isArray(dd.synonyms)) {
+          for (const [k, v] of Object.entries(dd.synonyms as Record<string, unknown>)) {
+            if (Array.isArray(v)) {
+              const cleaned = v.map((s) => String(s).toLowerCase().trim()).filter(Boolean);
+              if (cleaned.length > 0) cloudSyn[k.toLowerCase().trim()] = cleaned;
+            }
+          }
+        }
+        if (Object.keys(cloudEntries).length > 0) {
+          setCustomDictionary((prev) => {
+            const merged = { ...prev, ...cloudEntries };
+            try {
+              localStorage.setItem('ria_admin_custom_dict', JSON.stringify(merged));
+            } catch {
+              // Ignore storage errors
+            }
+            return merged;
+          });
+        }
+        if (Object.keys(cloudSyn).length > 0) {
+          setSynonyms((prev) => {
+            const merged = { ...prev, ...cloudSyn };
+            try {
+              localStorage.setItem('ria_admin_synonyms', JSON.stringify(merged));
+            } catch {
+              // Ignore storage errors
+            }
+            return merged;
+          });
+        }
+      }
+    } catch (err) {
+      console.warn('Dictionary hydration notice:', err);
+    }
   };
 
   // Firebase auth observer & Firestore hydration
@@ -611,182 +671,195 @@ function WorkspaceApp() {
           setProfile(fresh);
         }
       } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, `users/${signedUser.uid}`);
+        console.warn('User profile hydration notice:', err);
       }
 
-      // Hydrate owner-scoped collections with bounded queries
+      // Hydrate owner-scoped collections with bounded queries independently (no composite index required)
       try {
-        const [memSnap, keySnap, usageSnap, txSnap, relSnap] = await Promise.all([
+        const [memRes, keyRes, usageRes, txRes, relRes] = await Promise.allSettled([
           getDocs(query(collection(db, 'memories'), where('ownerId', '==', signedUser.uid), limit(50))),
           getDocs(query(collection(db, 'apiKeys'), where('ownerId', '==', signedUser.uid), limit(30))),
-          getDocs(query(collection(db, 'usageLogs'), where('ownerId', '==', signedUser.uid), orderBy('createdAt', 'desc'), limit(50))),
+          getDocs(query(collection(db, 'usageLogs'), where('ownerId', '==', signedUser.uid), limit(50))),
           getDocs(query(collection(db, 'transactions'), where('ownerId', '==', signedUser.uid), limit(30))),
           getDocs(query(collection(db, 'sourceReleases'), where('isPublic', '==', true), limit(15))),
         ]);
 
-        const cloudMemories: MemoryEntry[] = memSnap.docs.map((d) => {
-          const data = d.data();
-          return {
-            id: d.id,
-            ownerId: String(data.ownerId),
-            title: String(data.title),
-            content: String(data.content),
-            category: data.category as MemoryEntry['category'],
-            sourceType: data.sourceType as MemoryEntry['sourceType'],
-            tokenEstimate: Number(data.tokenEstimate || 0),
-            createdAt: toMillis(data.createdAt),
-            updatedAt: toMillis(data.updatedAt),
-          };
-        });
-        if (cloudMemories.length > 0) {
-          for (const m of cloudMemories) await idbStore.saveMemory(m);
-          setMemories((prev) => {
-            const byId = new Map(prev.map((x) => [x.id, x]));
-            cloudMemories.forEach((x) => byId.set(x.id, x));
-            return Array.from(byId.values()).sort((a, b) => b.updatedAt - a.updatedAt);
-          });
-        }
-
-        const loadedKeys: ApiKeyItem[] = keySnap.docs.map((d) => {
-          const data = d.data();
-          return {
-            id: d.id,
-            ownerId: String(data.ownerId),
-            name: String(data.name),
-            keyPrefix: String(data.keyPrefix),
-            keyHash: String(data.keyHash),
-            rpmLimit: Number(data.rpmLimit),
-            tpmLimit: Number(data.tpmLimit),
-            dailyTokenLimit: Number(data.dailyTokenLimit),
-            totalRequests: Number(data.totalRequests || 0),
-            totalTokens: Number(data.totalTokens || 0),
-            status: data.status as 'active' | 'revoked',
-            createdAt: toMillis(data.createdAt),
-            updatedAt: toMillis(data.updatedAt),
-          };
-        });
-        setApiKeys(loadedKeys);
-
-        // Register active hashed keys with server registry & ensure Firestore /apiKeyLookup stays synced for Netlify/serverless
-        loadedKeys.forEach((k) => {
-          if (k.status === 'active') {
-            authFetch('/api/keys/register', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                keyHash: k.keyHash,
-                keyPrefix: k.keyPrefix,
-                ownerId: k.ownerId,
-                rpmLimit: k.rpmLimit,
-                tpmLimit: k.tpmLimit,
-                dailyTokenLimit: k.dailyTokenLimit,
-                status: k.status,
-              }),
-            }).catch(() => {});
-          }
-          if (/^[a-f0-9]{64}$/.test(k.keyHash) && signedUser.emailVerified) {
-            const lookupRef = doc(db, 'apiKeyLookup', k.keyHash);
-            getDoc(lookupRef)
-              .then((snap) => {
-                if (!snap.exists()) {
-                  return setDoc(lookupRef, {
-                    ownerId: k.ownerId,
-                    keyPrefix: k.keyPrefix,
-                    rpmLimit: k.rpmLimit,
-                    tpmLimit: k.tpmLimit,
-                    dailyTokenLimit: k.dailyTokenLimit,
-                    totalRequests: k.totalRequests || 0,
-                    totalTokens: k.totalTokens || 0,
-                    status: k.status,
-                    createdAt: serverTimestamp(),
-                    updatedAt: serverTimestamp(),
-                  });
-                }
-                const ld = snap.data();
-                const reqs = Number(ld.totalRequests || 0);
-                const toks = Number(ld.totalTokens || 0);
-                if (reqs > k.totalRequests || toks > k.totalTokens) {
-                  setApiKeys((prev) =>
-                    prev.map((item) =>
-                      item.keyHash === k.keyHash
-                        ? {
-                            ...item,
-                            totalRequests: Math.max(item.totalRequests, reqs),
-                            totalTokens: Math.max(item.totalTokens, toks),
-                          }
-                        : item
-                    )
-                  );
-                }
-              })
-              .catch(() => {});
-          }
-        });
-
-        setUsageLogs(
-          usageSnap.docs.map((d) => {
+        if (memRes.status === 'fulfilled') {
+          const cloudMemories: MemoryEntry[] = memRes.value.docs.map((d) => {
             const data = d.data();
             return {
               id: d.id,
               ownerId: String(data.ownerId),
-              source: data.source as UsageLogItem['source'],
-              keyPrefix: data.keyPrefix ? String(data.keyPrefix) : undefined,
-              model: String(data.model),
-              inputTokens: Number(data.inputTokens || 0),
-              outputTokens: Number(data.outputTokens || 0),
-              thinkingTokens: Number(data.thinkingTokens || 0),
-              totalTokens: Number(data.totalTokens || 0),
-              costUsd: Number(data.costUsd || 0),
-              latencyMs: Number(data.latencyMs || 0),
-              status: data.status as UsageLogItem['status'],
+              title: String(data.title),
+              content: String(data.content),
+              category: data.category as MemoryEntry['category'],
+              sourceType: data.sourceType as MemoryEntry['sourceType'],
+              tokenEstimate: Number(data.tokenEstimate || 0),
               createdAt: toMillis(data.createdAt),
+              updatedAt: toMillis(data.updatedAt),
             };
-          })
-        );
+          });
+          if (cloudMemories.length > 0) {
+            for (const m of cloudMemories) await idbStore.saveMemory(m);
+            setMemories((prev) => {
+              const byId = new Map(prev.map((x) => [x.id, x]));
+              cloudMemories.forEach((x) => byId.set(x.id, x));
+              return Array.from(byId.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+            });
+          }
+        }
 
-        setTransactions(
-          txSnap.docs
-            .map((d) => {
-              const data = d.data();
-              return {
-                id: d.id,
-                ownerId: String(data.ownerId),
-                reference: String(data.reference),
-                amountNgn: Number(data.amountNgn || 0),
-                amountUsd: Number(data.amountUsd || 0),
-                currency: (data.currency as 'NGN' | 'USD') || 'NGN',
-                planId: data.planId as PlanId | 'topup',
-                tokensCredited: Number(data.tokensCredited || 0),
-                status: data.status as TransactionItem['status'],
-                channel: String(data.channel || 'paystack'),
-                description: String(data.description || ''),
-                createdAt: toMillis(data.createdAt),
-                updatedAt: toMillis(data.updatedAt),
-              };
-            })
-            .sort((a, b) => b.createdAt - a.createdAt)
-        );
+        if (keyRes.status === 'fulfilled') {
+          const loadedKeys: ApiKeyItem[] = keyRes.value.docs.map((d) => {
+            const data = d.data();
+            return {
+              id: d.id,
+              ownerId: String(data.ownerId),
+              name: String(data.name),
+              keyPrefix: String(data.keyPrefix),
+              keyHash: String(data.keyHash),
+              rpmLimit: Number(data.rpmLimit),
+              tpmLimit: Number(data.tpmLimit),
+              dailyTokenLimit: Number(data.dailyTokenLimit),
+              totalRequests: Number(data.totalRequests || 0),
+              totalTokens: Number(data.totalTokens || 0),
+              status: data.status as 'active' | 'revoked',
+              createdAt: toMillis(data.createdAt),
+              updatedAt: toMillis(data.updatedAt),
+            };
+          });
+          setApiKeys(loadedKeys);
 
-        setReleases(
-          relSnap.docs
-            .map((d) => {
-              const data = d.data();
-              return {
-                id: d.id,
-                ownerId: String(data.ownerId),
-                version: String(data.version),
-                license: String(data.license),
-                runtime: String(data.runtime),
-                notes: String(data.notes),
-                fileCount: Number(data.fileCount || 0),
-                isPublic: Boolean(data.isPublic),
-                createdAt: toMillis(data.createdAt),
-              };
-            })
-            .sort((a, b) => b.createdAt - a.createdAt)
-        );
+          // Register active hashed keys with server registry & ensure Firestore /apiKeyLookup stays synced cleanly
+          loadedKeys.forEach((k) => {
+            if (k.status === 'active') {
+              authFetch('/api/keys/register', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  keyHash: k.keyHash,
+                  keyPrefix: k.keyPrefix,
+                  ownerId: k.ownerId,
+                  rpmLimit: k.rpmLimit,
+                  tpmLimit: k.tpmLimit,
+                  dailyTokenLimit: k.dailyTokenLimit,
+                  status: k.status,
+                }),
+              }).catch(() => {});
+            }
+            if (/^[a-f0-9]{64}$/.test(k.keyHash) && signedUser.emailVerified) {
+              const lookupRef = doc(db, 'apiKeyLookup', k.keyHash);
+              getDoc(lookupRef)
+                .then((snap) => {
+                  if (!snap.exists()) {
+                    if (k.status !== 'active') return;
+                    return setDoc(lookupRef, {
+                      ownerId: k.ownerId,
+                      keyPrefix: k.keyPrefix,
+                      rpmLimit: k.rpmLimit,
+                      tpmLimit: k.tpmLimit,
+                      dailyTokenLimit: k.dailyTokenLimit,
+                      totalRequests: 0,
+                      totalTokens: 0,
+                      status: 'active',
+                      createdAt: serverTimestamp(),
+                      updatedAt: serverTimestamp(),
+                    });
+                  }
+                  const ld = snap.data();
+                  const reqs = Number(ld.totalRequests || 0);
+                  const toks = Number(ld.totalTokens || 0);
+                  if (reqs > k.totalRequests || toks > k.totalTokens) {
+                    setApiKeys((prev) =>
+                      prev.map((item) =>
+                        item.keyHash === k.keyHash
+                          ? {
+                              ...item,
+                              totalRequests: Math.max(item.totalRequests, reqs),
+                              totalTokens: Math.max(item.totalTokens, toks),
+                            }
+                          : item
+                      )
+                    );
+                  }
+                })
+                .catch(() => {});
+            }
+          });
+        }
+
+        if (usageRes.status === 'fulfilled') {
+          setUsageLogs(
+            usageRes.value.docs
+              .map((d) => {
+                const data = d.data();
+                return {
+                  id: d.id,
+                  ownerId: String(data.ownerId),
+                  source: data.source as UsageLogItem['source'],
+                  keyPrefix: data.keyPrefix ? String(data.keyPrefix) : undefined,
+                  model: String(data.model),
+                  inputTokens: Number(data.inputTokens || 0),
+                  outputTokens: Number(data.outputTokens || 0),
+                  thinkingTokens: Number(data.thinkingTokens || 0),
+                  totalTokens: Number(data.totalTokens || 0),
+                  costUsd: Number(data.costUsd || 0),
+                  latencyMs: Number(data.latencyMs || 0),
+                  status: data.status as UsageLogItem['status'],
+                  createdAt: toMillis(data.createdAt),
+                };
+              })
+              .sort((a, b) => b.createdAt - a.createdAt)
+          );
+        }
+
+        if (txRes.status === 'fulfilled') {
+          setTransactions(
+            txRes.value.docs
+              .map((d) => {
+                const data = d.data();
+                return {
+                  id: d.id,
+                  ownerId: String(data.ownerId),
+                  reference: String(data.reference),
+                  amountNgn: Number(data.amountNgn || 0),
+                  amountUsd: Number(data.amountUsd || 0),
+                  currency: (data.currency as 'NGN' | 'USD') || 'NGN',
+                  planId: data.planId as PlanId | 'topup',
+                  tokensCredited: Number(data.tokensCredited || 0),
+                  status: data.status as TransactionItem['status'],
+                  channel: String(data.channel || 'paystack'),
+                  description: String(data.description || ''),
+                  createdAt: toMillis(data.createdAt),
+                  updatedAt: toMillis(data.updatedAt),
+                };
+              })
+              .sort((a, b) => b.createdAt - a.createdAt)
+          );
+        }
+
+        if (relRes.status === 'fulfilled') {
+          setReleases(
+            relRes.value.docs
+              .map((d) => {
+                const data = d.data();
+                return {
+                  id: d.id,
+                  ownerId: String(data.ownerId),
+                  version: String(data.version),
+                  license: String(data.license),
+                  runtime: String(data.runtime),
+                  notes: String(data.notes),
+                  fileCount: Number(data.fileCount || 0),
+                  isPublic: Boolean(data.isPublic),
+                  createdAt: toMillis(data.createdAt),
+                };
+              })
+              .sort((a, b) => b.createdAt - a.createdAt)
+          );
+        }
       } catch (err) {
-        console.error('Firestore hydration notice:', err);
+        console.warn('Firestore hydration notice:', err);
       }
 
       await hydratePublicCloudBrain();
@@ -940,8 +1013,8 @@ function WorkspaceApp() {
     setConversations((prev) => [updatedMeta, ...prev.filter((c) => c.id !== convId)]);
     setActiveConversationId(convId);
 
-    // Sync compact conversation metadata to Firestore if signed in
-    if (user) {
+    // Sync compact conversation metadata to Firestore only if signed in & verified
+    if (user?.emailVerified) {
       try {
         const ref = doc(db, 'conversations', convId);
         if (existing) {
@@ -984,7 +1057,7 @@ function WorkspaceApp() {
       setActiveConversationId(null);
       setMessages([]);
     }
-    if (user) {
+    if (user?.emailVerified) {
       deleteDoc(doc(db, 'conversations', id)).catch(() => {});
     }
   };
@@ -1012,7 +1085,7 @@ function WorkspaceApp() {
     }
     setMemories((prev) => [entry, ...prev]);
 
-    if (user) {
+    if (user?.emailVerified) {
       try {
         await setDoc(doc(db, 'memories', id), {
           ownerId: user.uid,
@@ -1025,7 +1098,7 @@ function WorkspaceApp() {
           updatedAt: serverTimestamp(),
         });
       } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, `memories/${id}`);
+        console.warn('Memory cloud sync skipped:', err);
       }
     }
   };
@@ -1035,11 +1108,11 @@ function WorkspaceApp() {
       await idbStore.deleteMemory(id);
     }
     setMemories((prev) => prev.filter((m) => m.id !== id));
-    if (user) {
+    if (user?.emailVerified) {
       try {
         await deleteDoc(doc(db, 'memories', id));
       } catch (err) {
-        handleFirestoreError(err, OperationType.DELETE, `memories/${id}`);
+        console.warn('Memory cloud delete skipped:', err);
       }
     }
   };
@@ -1051,7 +1124,7 @@ function WorkspaceApp() {
       await Promise.all(ids.map((id) => idbStore.deleteMemory(id).catch(() => {})));
     }
     setMemories((prev) => prev.filter((m) => !idSet.has(m.id)));
-    if (user) {
+    if (user?.emailVerified) {
       await Promise.all(
         ids.map((id) => deleteDoc(doc(db, 'memories', id)).catch(() => {}))
       );
@@ -1092,7 +1165,7 @@ function WorkspaceApp() {
       createdAt: Date.now(),
     };
     setUsageLogs((prev) => [localLog, ...prev]);
-    if (!user) return;
+    if (!user?.emailVerified) return;
 
     try {
       await setDoc(doc(db, 'usageLogs', id), {
@@ -1129,7 +1202,10 @@ function WorkspaceApp() {
     tpmLimit: number;
     dailyTokenLimit: number;
   }): Promise<string | null> => {
-    if (!user) return null;
+    if (!user) throw new Error('Sign in to generate API keys.');
+    if (!user.emailVerified) {
+      throw new Error('Verify your email via the banner above before generating API keys.');
+    }
     const { rawKey, prefix } = generateRiaApiKey();
     const keyHash = await sha256HexClient(rawKey);
     const id = generateSafeId('key');
@@ -1195,7 +1271,7 @@ function WorkspaceApp() {
       setApiKeys((prev) => [record, ...prev]);
       return rawKey;
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `apiKeys/${id}`);
+      throw new Error(err instanceof Error ? err.message : 'Failed to create API key.');
     }
   };
 
@@ -1203,8 +1279,35 @@ function WorkspaceApp() {
     key: ApiKeyItem,
     limits: { rpmLimit: number; tpmLimit: number; dailyTokenLimit: number }
   ) => {
-    if (!user) return;
+    if (!user) throw new Error('Sign in first.');
+    if (!user.emailVerified) {
+      throw new Error('Verify your email via the banner above before updating API key limits.');
+    }
     try {
+      const lookupRef = doc(db, 'apiKeyLookup', key.keyHash);
+      const lookupSnap = await getDoc(lookupRef);
+      const lookupWrite = lookupSnap.exists()
+        ? updateDoc(lookupRef, {
+            rpmLimit: limits.rpmLimit,
+            tpmLimit: limits.tpmLimit,
+            dailyTokenLimit: limits.dailyTokenLimit,
+            updatedAt: serverTimestamp(),
+          })
+        : key.status === 'active'
+          ? setDoc(lookupRef, {
+              ownerId: key.ownerId,
+              keyPrefix: key.keyPrefix,
+              rpmLimit: limits.rpmLimit,
+              tpmLimit: limits.tpmLimit,
+              dailyTokenLimit: limits.dailyTokenLimit,
+              totalRequests: 0,
+              totalTokens: 0,
+              status: 'active',
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            })
+          : Promise.resolve();
+
       await Promise.all([
         updateDoc(doc(db, 'apiKeys', key.id), {
           rpmLimit: limits.rpmLimit,
@@ -1212,23 +1315,7 @@ function WorkspaceApp() {
           dailyTokenLimit: limits.dailyTokenLimit,
           updatedAt: serverTimestamp(),
         }),
-        setDoc(doc(db, 'apiKeyLookup', key.keyHash), {
-          ownerId: key.ownerId,
-          keyPrefix: key.keyPrefix,
-          rpmLimit: limits.rpmLimit,
-          tpmLimit: limits.tpmLimit,
-          dailyTokenLimit: limits.dailyTokenLimit,
-          status: key.status,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        }).catch(() =>
-          updateDoc(doc(db, 'apiKeyLookup', key.keyHash), {
-            rpmLimit: limits.rpmLimit,
-            tpmLimit: limits.tpmLimit,
-            dailyTokenLimit: limits.dailyTokenLimit,
-            updatedAt: serverTimestamp(),
-          })
-        ),
+        lookupWrite,
       ]);
       await authFetch('/api/keys/register', {
         method: 'POST',
@@ -1247,38 +1334,34 @@ function WorkspaceApp() {
         prev.map((k) => (k.id === key.id ? { ...k, ...limits, updatedAt: Date.now() } : k))
       );
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `apiKeys/${key.id}`);
+      throw new Error(err instanceof Error ? err.message : 'Failed to update API key limits.');
     }
   };
 
   const handleRevokeKey = async (key: ApiKeyItem) => {
-    if (!user) return;
+    if (!user) throw new Error('Sign in first.');
+    if (!user.emailVerified) {
+      throw new Error('Verify your email via the banner above before revoking API keys.');
+    }
     try {
+      const lookupRef = doc(db, 'apiKeyLookup', key.keyHash);
+      const lookupSnap = await getDoc(lookupRef);
       await Promise.all([
         updateDoc(doc(db, 'apiKeys', key.id), {
           status: 'revoked',
           updatedAt: serverTimestamp(),
         }),
-        updateDoc(doc(db, 'apiKeyLookup', key.keyHash), {
-          status: 'revoked',
-          updatedAt: serverTimestamp(),
-        }).catch(() =>
-          setDoc(doc(db, 'apiKeyLookup', key.keyHash), {
-            ownerId: key.ownerId,
-            keyPrefix: key.keyPrefix,
-            rpmLimit: key.rpmLimit,
-            tpmLimit: key.tpmLimit,
-            dailyTokenLimit: key.dailyTokenLimit,
-            status: 'revoked',
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          })
-        ),
+        lookupSnap.exists()
+          ? updateDoc(lookupRef, {
+              status: 'revoked',
+              updatedAt: serverTimestamp(),
+            })
+          : Promise.resolve(),
       ]);
       await authFetch(`/api/keys/${key.keyHash}`, { method: 'DELETE' }).catch(() => {});
       setApiKeys((prev) => prev.map((k) => (k.id === key.id ? { ...k, status: 'revoked' } : k)));
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `apiKeys/${key.id}`);
+      throw new Error(err instanceof Error ? err.message : 'Failed to revoke API key.');
     }
   };
 
@@ -1290,6 +1373,9 @@ function WorkspaceApp() {
     description: string;
   }) => {
     if (!user) throw new Error('Please sign in first.');
+    if (!user.emailVerified) {
+      throw new Error('Verify your email via the banner above before starting Paystack checkout.');
+    }
     const res = await authFetch('/api/paystack/initialize', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1478,7 +1564,7 @@ function WorkspaceApp() {
   }, [user, transactions]);
 
   const handlePublishRelease = async (notes: string, version: string) => {
-    if (!user) return;
+    if (!user || !isAdmin) throw new Error('Only the verified Admin can publish release manifests.');
     const id = generateSafeId('rel');
     const { getOpenSourceManifest } = await import('./lib/sourceExporter');
     const filesCount = getOpenSourceManifest().length;
@@ -1543,6 +1629,13 @@ function WorkspaceApp() {
       updatedAt: Date.now(),
     };
     setTrainingSamples((prev) => [created, ...prev]);
+    if (isCurrentUserAdmin()) {
+      authFetch('/api/brain/learn-sample', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ intent: cleanIntent, prompt: cleanPrompt, response: cleanResponse }),
+      }).catch(() => {});
+    }
   };
 
   const handleUpdateTrainingSample = async (
@@ -1572,6 +1665,13 @@ function WorkspaceApp() {
           : s
       )
     );
+    if (isCurrentUserAdmin()) {
+      authFetch('/api/brain/learn-sample', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ intent: cleanIntent, prompt: cleanPrompt, response: cleanResponse }),
+      }).catch(() => {});
+    }
   };
 
   const handleDeleteTrainingSample = async (id: string) => {
@@ -1777,6 +1877,7 @@ function WorkspaceApp() {
     setDownloadedModels((prev) => [meta, ...prev.filter((m) => m.version !== meta.version)]);
 
     if (isCurrentUserAdmin()) {
+      const int8Pkg = buildHuggingFaceInt8Package(deployed);
       authFetch('/api/brain/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1787,9 +1888,18 @@ function WorkspaceApp() {
           ngrams: deployed.ngrams,
           trigrams: deployed.trigrams,
           dictionary: deployed.dictionary,
+          synonyms: deployed.synonyms,
           knowledge: deployed.knowledge,
+          weightsUrl: cleanWeightsUrl,
+          fullWeightsJson: JSON.stringify(deployed),
+          int8PackageJson: int8Pkg.json,
         }),
-      }).catch(() => {});
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data: { huggingFace?: typeof huggingFaceStatus } | null) => {
+          if (data?.huggingFace) setHuggingFaceStatus(data.huggingFace);
+        })
+        .catch(() => {});
       syncPicturesToServer(pictureSamples);
     }
 
@@ -1992,10 +2102,12 @@ function WorkspaceApp() {
       consolidation?: Parameters<typeof applyConsolidationPayload>[0];
       memory?: typeof serverMemory;
       pendingWebHits?: PendingWebHitItem[];
+      huggingFace?: typeof huggingFaceStatus;
     };
     applyConsolidationPayload(data.consolidation);
     if (data.memory) setServerMemory(data.memory);
     if (Array.isArray(data.pendingWebHits)) setPendingWebHits(data.pendingWebHits);
+    if (data.huggingFace) setHuggingFaceStatus(data.huggingFace);
   };
 
   const handleRunConsolidation = async (): Promise<{ message: string; ok: boolean }> => {
@@ -2080,21 +2192,52 @@ function WorkspaceApp() {
     nextEntries: Record<string, string>,
     nextSynonyms: Record<string, string[]>
   ): Promise<{ ok: boolean; message: string }> => {
-    setCustomDictionary(nextEntries);
-    setSynonyms(nextSynonyms);
+    const cleanEntries: Record<string, string> = {};
+    for (const [k, v] of Object.entries(nextEntries)) {
+      if (Object.keys(cleanEntries).length >= 500) break;
+      const key = String(k || '').toLowerCase().trim().slice(0, 64);
+      const val = String(v || '').trim().slice(0, 420);
+      if (key.length >= 2 && val.length >= 3) cleanEntries[key] = val;
+    }
+    const cleanSynonyms: Record<string, string[]> = {};
+    for (const [k, list] of Object.entries(nextSynonyms)) {
+      if (Object.keys(cleanSynonyms).length >= 200) break;
+      const key = String(k || '').toLowerCase().trim().slice(0, 32);
+      if (!key || !Array.isArray(list)) continue;
+      const alts = Array.from(
+        new Set(list.map((s) => String(s || '').toLowerCase().trim().slice(0, 32)).filter((s) => s && s !== key))
+      ).slice(0, 12);
+      if (alts.length > 0) cleanSynonyms[key] = alts;
+    }
+
+    setCustomDictionary(cleanEntries);
+    setSynonyms(cleanSynonyms);
     try {
-      localStorage.setItem('ria_admin_custom_dict', JSON.stringify(nextEntries));
-      localStorage.setItem('ria_admin_synonyms', JSON.stringify(nextSynonyms));
+      localStorage.setItem('ria_admin_custom_dict', JSON.stringify(cleanEntries));
+      localStorage.setItem('ria_admin_synonyms', JSON.stringify(cleanSynonyms));
     } catch {
       // Ignore storage errors
     }
-    if (!isAdmin) {
+    if (!isAdmin || !user) {
       return { ok: true, message: 'Saved locally in browser.' };
+    }
+    let firestoreSaved = false;
+    try {
+      await setDoc(doc(db, 'riaDictionary', 'global'), {
+        ownerId: user.uid,
+        entries: cleanEntries,
+        synonyms: cleanSynonyms,
+        isPublic: true,
+        updatedAt: serverTimestamp(),
+      });
+      firestoreSaved = true;
+    } catch (err) {
+      console.warn('Firestore dictionary write notice:', err);
     }
     const res = await authFetch('/api/brain/dictionary-sync', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ entries: nextEntries, synonyms: nextSynonyms }),
+      body: JSON.stringify({ entries: cleanEntries, synonyms: cleanSynonyms, replace: true }),
     });
     const data = (await res.json().catch(() => ({}))) as {
       error?: string;
@@ -2102,11 +2245,16 @@ function WorkspaceApp() {
       synonymCount?: number;
     };
     if (!res.ok) {
-      return { ok: false, message: data.error || 'Saved locally, but Cloud Brain sync failed.' };
+      return {
+        ok: firestoreSaved,
+        message: firestoreSaved
+          ? `Saved to Firestore (/riaDictionary/global), but Cloud Brain sync failed: ${data.error || 'server offline'}.`
+          : data.error || 'Saved locally, but Cloud Brain sync failed.',
+      };
     }
     return {
       ok: true,
-      message: `Saved ${Object.keys(nextEntries).length} custom word(s) & ${Object.keys(nextSynonyms).length} synonym group(s) — synced (${data.dictionaryCount ?? 0} total dict on server).`,
+      message: `Saved ${Object.keys(cleanEntries).length} word(s) & ${Object.keys(cleanSynonyms).length} synonym group(s) to Firebase & Cloud Brain (${data.dictionaryCount ?? 0} total dict on server).`,
     };
   };
 
@@ -2186,6 +2334,9 @@ function WorkspaceApp() {
     feedback: LearningQueueItem['feedback']
   ) => {
     if (!user) throw new Error('Sign in to submit examples to the Admin Learning Queue.');
+    if (!user.emailVerified) {
+      throw new Error('Verify your email via the banner above to submit feedback to the training queue.');
+    }
     const cleanPrompt = promptText.trim().slice(0, 4000);
     const cleanResponse = responseText.trim().slice(0, 12000);
     if (!cleanPrompt || !cleanResponse) return;
@@ -2259,6 +2410,151 @@ function WorkspaceApp() {
     loadedBrainsRef.current.set(updated.version, updated);
     setBrain(updated);
     setDownloadedModels((prev) => [meta, ...prev.filter((m) => m.version !== meta.version)]);
+  };
+
+  const handleEnsureExportableBrain = async (targetVersion?: string): Promise<RiaBrainWeights | null> => {
+    const targetManifest = targetVersion
+      ? availableModels.find((m) => m.version === targetVersion) ||
+        (brainManifest?.version === targetVersion ? brainManifest : undefined)
+      : brainManifest || availableModels[0];
+
+    const resolvedManifest = isAdmin
+      ? targetManifest
+      : targetManifest?.offlineDownloadable
+        ? targetManifest
+        : availableModels.find((m) => m.offlineDownloadable);
+
+    const desiredVer = resolvedManifest?.version || (isAdmin ? targetVersion || brainManifest?.version : undefined);
+    if (!desiredVer && !isAdmin) return null;
+
+    if (brain && (!desiredVer || brain.version === desiredVer) && (isAdmin || resolvedManifest?.offlineDownloadable)) {
+      return brain;
+    }
+
+    if (desiredVer) {
+      const memCached = loadedBrainsRef.current.get(desiredVer);
+      if (memCached) return memCached;
+
+      const idbBundle = await idbStore.loadModelBundle(desiredVer).catch(() => null);
+      if (idbBundle?.brain) {
+        loadedBrainsRef.current.set(desiredVer, idbBundle.brain);
+        loadedPicturesRef.current.set(desiredVer, idbBundle.pictures);
+        if (isAdmin && !brain) setBrain(idbBundle.brain);
+        return idbBundle.brain;
+      }
+
+      const safeVer = desiredVer.trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+      const shardCount = Math.max(1, resolvedManifest?.shardCount || 1);
+      const fetchedShards: Array<{ shardIndex: number; payload: string }> = [];
+      for (let i = 0; i < shardCount; i++) {
+        try {
+          let snap = await getDoc(doc(db, 'riaBrainShards', `v_${safeVer}_shard_${i}`));
+          if (!snap.exists() && i === 0) {
+            snap = await getDoc(doc(db, 'riaBrainShards', 'shard_0'));
+          }
+          if (!snap.exists()) continue;
+          const d = snap.data();
+          if (String(d.version) === desiredVer || i === 0) {
+            fetchedShards.push({ shardIndex: Number(d.shardIndex ?? i), payload: String(d.payload || '') });
+          }
+        } catch {
+          // Continue checking remaining shards
+        }
+      }
+      const assembled = reassembleBrainFromShards(fetchedShards);
+      if (assembled) {
+        loadedBrainsRef.current.set(assembled.version, assembled);
+        if (isAdmin && !brain) setBrain(assembled);
+        return assembled;
+      }
+    }
+
+    if (isAdmin) {
+      try {
+        const res = await authFetch('/api/brain/export-weights');
+        if (res.ok) {
+          const data = (await res.json()) as {
+            weights?: {
+              version?: string;
+              vocab?: string[];
+              ngrams?: Record<string, Array<[string, number]>>;
+              trigrams?: Record<string, Array<[string, number]>>;
+              dictionary?: Record<string, string>;
+              synonyms?: Record<string, string[]>;
+              knowledge?: Array<{ intent: string; prompt: string; response: string }>;
+            };
+          };
+          const w = data.weights;
+          if (w && Array.isArray(w.knowledge) && w.knowledge.length > 0) {
+            const synthesized = trainRiaBrain(
+              w.knowledge.map((k, idx) => ({
+                id: `srv_${idx}`,
+                kind: 'qa',
+                intent: k.intent || 'general',
+                prompt: k.prompt,
+                response: k.response,
+                source: 'admin',
+              })),
+              {
+                version: w.version || desiredVer || '1.0.0',
+                epochs: 12,
+                customDictionary: w.dictionary || customDictionary,
+                synonyms: w.synonyms || synonyms,
+              }
+            );
+            if (Array.isArray(w.vocab) && w.vocab.length > 0) synthesized.vocab = w.vocab;
+            if (w.ngrams) synthesized.ngrams = w.ngrams;
+            if (w.trigrams) synthesized.trigrams = w.trigrams;
+            loadedBrainsRef.current.set(synthesized.version, synthesized);
+            return synthesized;
+          }
+        }
+      } catch {
+        // Fallback below
+      }
+    }
+
+    return null;
+  };
+
+  const handleSyncHuggingFace = async (
+    repoOrUrl?: string
+  ): Promise<{ ok: boolean; message: string; commitUrl?: string }> => {
+    if (!isAdmin) {
+      return { ok: false, message: 'Admin privileges required to push to Hugging Face.' };
+    }
+    const exportable = await handleEnsureExportableBrain(brainManifest?.version);
+    const fullWeightsJson = exportable ? JSON.stringify(exportable) : undefined;
+    const int8PackageJson = exportable && exportable.W1.length > 0 ? buildHuggingFaceInt8Package(exportable).json : undefined;
+
+    const res = await authFetch('/api/brain/hf-sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        repoId: repoOrUrl?.trim() || undefined,
+        reason: 'manual_admin_commit',
+        fullWeightsJson,
+        int8PackageJson,
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      error?: string;
+      commitUrl?: string;
+      huggingFace?: typeof huggingFaceStatus;
+    };
+    if (data.huggingFace) setHuggingFaceStatus(data.huggingFace);
+    if (!res.ok || !data.ok) {
+      return {
+        ok: false,
+        message: data.error || 'Could not commit weights to Hugging Face.',
+      };
+    }
+    return {
+      ok: true,
+      message: `Committed Cloud Brain weights to ${data.huggingFace?.repoId || 'Hugging Face Hub'}.`,
+      commitUrl: data.commitUrl,
+    };
   };
 
   if (!authReady) {
@@ -2388,12 +2684,12 @@ function WorkspaceApp() {
   const activeLabel = navItems.find((n) => n.id === activeView)?.label || 'Chat';
 
   return (
-    <div className="min-h-screen flex bg-[#F7F8FA] dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100">
+    <div className="h-screen overflow-hidden flex bg-[#F7F8FA] dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100">
       {/* Desktop Sidebar */}
       <aside className="hidden md:flex w-60 shrink-0 flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1623]">
         <div className="h-16 px-5 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2.5">
           <img
-            src="/src/assets/images/ria_brand_icon_1798669366030.jpg"
+            src={riaBrandIcon}
             alt="ria"
             referrerPolicy="no-referrer"
             className="w-7 h-7 rounded-md object-cover border border-slate-200 dark:border-slate-700"
@@ -2486,7 +2782,7 @@ function WorkspaceApp() {
       )}
 
       {/* Main Column */}
-      <div className="flex-1 flex flex-col min-w-0">
+      <div className="flex-1 flex flex-col min-w-0 min-h-0">
         <header className="h-16 px-4 md:px-6 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1623] flex items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <button
@@ -2518,34 +2814,36 @@ function WorkspaceApp() {
           </div>
         </header>
 
-        <main className="flex-1 overflow-y-auto">
-          {coldStartBanner}
-          {user && !user.emailVerified && (
-            <div className="px-4 md:px-6 py-2.5 border-b border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-300">
-              <span>
-                Verify <strong>{user.email}</strong> via the link we emailed you to unlock cloud sync and API keys
-                {isAdminEmail(user.email) ? ' (and Admin access)' : ''}.
-                {verifyNotice ? ` · ${verifyNotice}` : ''}
-              </span>
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={handleResendVerification}
-                  className="px-2.5 py-1 rounded border border-amber-300 dark:border-amber-700 hover:bg-amber-100 dark:hover:bg-amber-900/50 font-medium"
-                >
-                  Resend email
-                </button>
-                <button
-                  type="button"
-                  onClick={handleRefreshVerification}
-                  disabled={checkingVerify}
-                  className="px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-700 text-white font-medium disabled:opacity-60"
-                >
-                  {checkingVerify ? 'Checking...' : "I've verified"}
-                </button>
+        <main className={`flex-1 flex flex-col min-h-0 ${activeView === 'chat' ? 'overflow-hidden' : 'overflow-y-auto'}`}>
+          <div className="shrink-0">
+            {coldStartBanner}
+            {user && !user.emailVerified && (
+              <div className="px-4 md:px-6 py-2.5 border-b border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-300">
+                <span>
+                  Verify <strong>{user.email}</strong> via the link we emailed you to unlock cloud sync and API keys
+                  {isAdminEmail(user.email) ? ' (and Admin access)' : ''}.
+                  {verifyNotice ? ` · ${verifyNotice}` : ''}
+                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleResendVerification}
+                    className="px-2.5 py-1 rounded border border-amber-300 dark:border-amber-700 hover:bg-amber-100 dark:hover:bg-amber-900/50 font-medium"
+                  >
+                    Resend email
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleRefreshVerification}
+                    disabled={checkingVerify}
+                    className="px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-700 text-white font-medium disabled:opacity-60"
+                  >
+                    {checkingVerify ? 'Checking...' : "I've verified"}
+                  </button>
+                </div>
               </div>
-            </div>
-          )}
+            )}
+          </div>
 
           <Suspense fallback={<div className="p-8 text-center text-sm text-slate-500 dark:text-slate-400">Loading view...</div>}>
             {activeView === 'chat' && (
@@ -2616,6 +2914,9 @@ function WorkspaceApp() {
                 customDictionary={customDictionary}
                 synonyms={synonyms}
                 onSaveCustomDictionary={handleSaveCustomDictionary}
+                huggingFaceStatus={huggingFaceStatus}
+                onEnsureExportableBrain={handleEnsureExportableBrain}
+                onSyncHuggingFace={handleSyncHuggingFace}
               />
             )}
 
@@ -2683,6 +2984,11 @@ function WorkspaceApp() {
                 activeLocalVersion={selectedModelKey.startsWith('local:') ? selectedModelKey.slice(6) : null}
                 activeBrain={brain}
                 onLoadLocalModel={handleLoadLocalModel}
+                onEnsureExportableBrain={handleEnsureExportableBrain}
+                onEnsureLatestOfflineWeights={() => {
+                  const allowed = availableModels.find((m) => m.offlineDownloadable);
+                  return allowed ? handleEnsureExportableBrain(allowed.version) : Promise.resolve(null);
+                }}
                 onDownloadModel={handleDownloadModel}
                 onDeleteDownloadedModel={handleDeleteDownloadedModel}
                 onSelectModelForChat={handleSelectModelForChat}

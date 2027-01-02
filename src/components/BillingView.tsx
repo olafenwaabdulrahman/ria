@@ -29,6 +29,7 @@ export function BillingView({
   onVerifyTransaction,
 }: BillingViewProps) {
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ text: string; url?: string } | null>(null);
 
   const tokensUsed = profile?.tokensUsed || 0;
@@ -285,14 +286,22 @@ export function BillingView({
                       {tx.status === 'pending' && (
                         <button
                           type="button"
+                          disabled={verifyingId === tx.id}
                           onClick={async () => {
-                            const msg = await onVerifyTransaction(tx);
-                            setNotice({ text: msg });
+                            setVerifyingId(tx.id);
+                            try {
+                              const msg = await onVerifyTransaction(tx);
+                              setNotice({ text: msg });
+                            } catch (err) {
+                              setNotice({ text: err instanceof Error ? err.message : 'Transaction verification failed.' });
+                            } finally {
+                              setVerifyingId(null);
+                            }
                           }}
-                          className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
+                          className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline disabled:opacity-50"
                         >
-                          <RefreshCw className="w-3 h-3" />
-                          Verify
+                          <RefreshCw className={`w-3 h-3 ${verifyingId === tx.id ? 'animate-spin' : ''}`} />
+                          {verifyingId === tx.id ? 'Verifying...' : 'Verify'}
                         </button>
                       )}
                     </td>

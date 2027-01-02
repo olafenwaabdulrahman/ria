@@ -150,6 +150,19 @@ interface BrainStudioViewProps {
     entries: Record<string, string>,
     synonyms: Record<string, string[]>
   ) => Promise<{ ok: boolean; message: string }>;
+  huggingFaceStatus?: {
+    configured: boolean;
+    autoSyncEnabled: boolean;
+    repoId: string;
+    repoUrl: string;
+    lastSyncedAt: number | null;
+    lastCommitUrl: string | null;
+    lastStatus: 'idle' | 'syncing' | 'synced' | 'error' | 'unconfigured';
+    lastError: string | null;
+    lastSummary: string | null;
+  } | null;
+  onEnsureExportableBrain?: (targetVersion?: string) => Promise<RiaBrainWeights | null>;
+  onSyncHuggingFace?: (repoOrUrl?: string) => Promise<{ ok: boolean; message: string; commitUrl?: string }>;
 }
 
 function SafeSvgThumbnail({ svg, title }: { svg: string; title: string }) {
@@ -245,10 +258,16 @@ export function BrainStudioView({
   customDictionary = {},
   synonyms = {},
   onSaveCustomDictionary,
+  huggingFaceStatus = null,
+  onEnsureExportableBrain,
+  onSyncHuggingFace,
 }: BrainStudioViewProps) {
   const [subTab, setSubTab] = useState<'platform' | 'overview' | 'corpus' | 'code' | 'dictionary' | 'pictures' | 'queue'>(
     isAdmin ? 'platform' : 'overview'
   );
+  const [exportingWeights, setExportingWeights] = useState<'json' | 'int8' | null>(null);
+  const [syncingHf, setSyncingHf] = useState(false);
+  const [hfNotice, setHfNotice] = useState<{ ok: boolean; message: string; commitUrl?: string } | null>(null);
   // Code snippet training state
   const [codeLang, setCodeLang] = useState('html');
   const [codePrompt, setCodePrompt] = useState('');
@@ -849,23 +868,56 @@ export function BrainStudioView({
     }
   };
 
-  const downloadWeights = () => {
-    if (!brain) return;
-    const blob = new Blob([JSON.stringify(brain)], { type: 'application/json' });
-    triggerDownload(blob, `ria-core-v${brain.version}-weights.json`);
+  const resolveBrainForExport = async (): Promise<RiaBrainWeights | null> => {
+    if (brain) return brain;
+    if (onEnsureExportableBrain) {
+      return onEnsureExportableBrain(manifest?.version);
+    }
+    return null;
   };
 
-  const downloadInt8HfPackage = () => {
-    if (!brain) return;
-    const pkg = buildHuggingFaceInt8Package(brain);
-    const blob = new Blob([pkg.json], { type: 'application/json' });
-    triggerDownload(blob, pkg.filename);
-    const savedPct = pkg.originalBytes > 0
-      ? Math.max(0, Math.round(((pkg.originalBytes - pkg.quantizedBytes) / pkg.originalBytes) * 100))
-      : 0;
-    setStatusMsg(
-      `Exported ${pkg.filename} (${formatBytes(pkg.quantizedBytes)}, ${savedPct}% smaller than ${formatBytes(pkg.originalBytes)} FP JSON).`
-    );
+  const downloadWeights = async () => {
+    setExportingWeights('json');
+    setErrorMsg(null);
+    try {
+      const targetBrain = await resolveBrainForExport();
+      if (!targetBrain) {
+        setErrorMsg('No trained checkpoint weights found to export yet. Train & deploy a model first.');
+        return;
+      }
+      const blob = new Blob([JSON.stringify(targetBrain, null, 2)], { type: 'application/json' });
+      triggerDownload(blob, `ria-core-v${targetBrain.version}-weights.json`);
+      setStatusMsg(`Exported ria-core-v${targetBrain.version}-weights.json (${formatBytes(blob.size)}).`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to export weights.');
+    } finally {
+      setExportingWeights(null);
+    }
+  };
+
+  const downloadInt8HfPackage = async () => {
+    setExportingWeights('int8');
+    setErrorMsg(null);
+    try {
+      const targetBrain = await resolveBrainForExport();
+      if (!targetBrain) {
+        setErrorMsg('No trained checkpoint weights found to quantize yet. Train & deploy a model first.');
+        return;
+      }
+      const pkg = buildHuggingFaceInt8Package(targetBrain);
+      const blob = new Blob([pkg.json], { type: 'application/json' });
+      triggerDownload(blob, pkg.filename);
+      const savedPct = pkg.originalBytes > 0
+        ? Math.max(0, Math.round(((pkg.originalBytes - pkg.quantizedBytes) / pkg.originalBytes) * 100))
+        : 0;
+      setStatusMsg(
+        `Exported ${pkg.filename} (${formatBytes(pkg.quantizedBytes)}, ${savedPct}% smaller than ${formatBytes(pkg.originalBytes)} FP JSON).`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to export Int8 Hugging Face package.');
+    } finally {
+      setExportingWeights(null);
+    }
   };
 
   // Non-admin read-only view (Training Platform & teaching controls are strictly Admin-only)
@@ -933,23 +985,25 @@ export function BrainStudioView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {brain && (
+          {(brain || manifest) && (
             <>
               <button
                 type="button"
+                disabled={exportingWeights !== null}
                 onClick={downloadWeights}
-                className="h-9 px-3 inline-flex items-center gap-1.5 text-xs font-medium bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 hover:border-blue-500 whitespace-nowrap"
+                className="h-9 px-3 inline-flex items-center gap-1.5 text-xs font-medium bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 hover:border-blue-500 whitespace-nowrap disabled:opacity-60"
               >
-                <Download className="w-3.5 h-3.5" />
-                Export weights
+                {exportingWeights === 'json' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                {exportingWeights === 'json' ? 'Exporting...' : 'Export weights'}
               </button>
               <button
                 type="button"
+                disabled={exportingWeights !== null}
                 onClick={downloadInt8HfPackage}
-                className="h-9 px-3 inline-flex items-center gap-1.5 text-xs font-medium bg-white dark:bg-[#111827] border border-blue-200 dark:border-blue-800 rounded-lg text-blue-700 dark:text-blue-300 hover:border-blue-500 whitespace-nowrap"
+                className="h-9 px-3 inline-flex items-center gap-1.5 text-xs font-medium bg-white dark:bg-[#111827] border border-blue-200 dark:border-blue-800 rounded-lg text-blue-700 dark:text-blue-300 hover:border-blue-500 whitespace-nowrap disabled:opacity-60"
               >
-                <Download className="w-3.5 h-3.5" />
-                Export Int8 HF
+                {exportingWeights === 'int8' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                {exportingWeights === 'int8' ? 'Quantizing...' : 'Export Int8 HF'}
               </button>
             </>
           )}
@@ -1247,8 +1301,11 @@ export function BrainStudioView({
                             disabled={reviewingId === item.id}
                             onClick={async () => {
                               setReviewingId(item.id);
+                              setErrorMsg(null);
                               try {
                                 await onReviewQueueItem(item, 'rejected');
+                              } catch (err) {
+                                setErrorMsg(err instanceof Error ? err.message : 'Failed to dismiss queue item.');
                               } finally {
                                 setReviewingId(null);
                               }
@@ -1262,9 +1319,12 @@ export function BrainStudioView({
                             disabled={reviewingId === item.id || !draft.trim()}
                             onClick={async () => {
                               setReviewingId(item.id);
+                              setErrorMsg(null);
                               try {
                                 await onReviewQueueItem(item, 'approved', draft.trim(), itemIntent.trim() || 'general');
                                 setStatusMsg('Taught ria and added lesson to corpus. Re-train & deploy when ready.');
+                              } catch (err) {
+                                setErrorMsg(err instanceof Error ? err.message : 'Failed to approve queue item.');
                               } finally {
                                 setReviewingId(null);
                               }
@@ -1953,6 +2013,135 @@ export function BrainStudioView({
               )}
             </div>
 
+            {/* Admin Weights Export & Hugging Face Auto-Commit */}
+            <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                    Admin weights export &amp; Hugging Face auto-commit
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Download full or Int8-quantized checkpoint weights for manual upload, or commit Cloud Brain updates directly to Hugging Face Hub.
+                  </p>
+                </div>
+                <span
+                  className={`text-[11px] font-medium px-2.5 py-1 rounded-md border ${
+                    huggingFaceStatus?.configured
+                      ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  {huggingFaceStatus?.configured
+                    ? `Auto-commit active · ${huggingFaceStatus.repoId}`
+                    : 'Server secret HF_TOKEN needed for auto-commit'}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={exportingWeights !== null || (!brain && !manifest)}
+                  onClick={downloadWeights}
+                  className="h-9 px-3.5 inline-flex items-center gap-1.5 text-xs font-medium bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:border-blue-500 rounded-lg text-slate-800 dark:text-slate-100 whitespace-nowrap disabled:opacity-50"
+                >
+                  {exportingWeights === 'json' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                  {exportingWeights === 'json' ? 'Exporting JSON...' : `Download Weights JSON${manifest ? ` (v${manifest.version})` : ''}`}
+                </button>
+                <button
+                  type="button"
+                  disabled={exportingWeights !== null || (!brain && !manifest)}
+                  onClick={downloadInt8HfPackage}
+                  className="h-9 px-3.5 inline-flex items-center gap-1.5 text-xs font-medium bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800 hover:border-blue-500 rounded-lg text-blue-700 dark:text-blue-300 whitespace-nowrap disabled:opacity-50"
+                >
+                  {exportingWeights === 'int8' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                  {exportingWeights === 'int8' ? 'Quantizing Int8...' : 'Download Int8 HF Package'}
+                </button>
+                {onSyncHuggingFace && (
+                  <button
+                    type="button"
+                    disabled={syncingHf}
+                    onClick={async () => {
+                      setSyncingHf(true);
+                      setHfNotice(null);
+                      try {
+                        const res = await onSyncHuggingFace(weightsUrl);
+                        setHfNotice(res);
+                      } catch (err) {
+                        setHfNotice({
+                          ok: false,
+                          message: err instanceof Error ? err.message : 'Hugging Face sync failed.',
+                        });
+                      } finally {
+                        setSyncingHf(false);
+                      }
+                    }}
+                    className="h-9 px-3.5 inline-flex items-center gap-1.5 text-xs font-medium bg-slate-900 dark:bg-white text-white dark:text-slate-900 hover:opacity-90 rounded-lg whitespace-nowrap disabled:opacity-50"
+                  >
+                    {syncingHf ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+                    {syncingHf ? 'Committing to HF...' : 'Commit Cloud Brain to Hugging Face'}
+                  </button>
+                )}
+              </div>
+
+              {(hfNotice || huggingFaceStatus?.lastSyncedAt || huggingFaceStatus?.lastError) && (
+                <div
+                  className={`px-3.5 py-2.5 rounded-lg border text-xs flex flex-wrap items-center justify-between gap-2 ${
+                    hfNotice && !hfNotice.ok
+                      ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300'
+                      : huggingFaceStatus?.lastStatus === 'error'
+                        ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300'
+                        : 'bg-slate-50 dark:bg-slate-900/70 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  <span>
+                    {hfNotice?.message ||
+                      huggingFaceStatus?.lastError ||
+                      `${huggingFaceStatus?.lastSummary || 'Last synced'} · ${huggingFaceStatus?.lastSyncedAt ? new Date(huggingFaceStatus.lastSyncedAt).toLocaleString() : ''}`}
+                  </span>
+                  {(hfNotice?.commitUrl || huggingFaceStatus?.lastCommitUrl) && (
+                    <a
+                      href={hfNotice?.commitUrl || huggingFaceStatus?.lastCommitUrl || '#'}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline font-medium"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      View commit
+                    </a>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Firebase Training Storage Locations */}
+            <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
+              <div className="text-xs font-semibold text-slate-900 dark:text-white">
+                Where ria training data &amp; weights live in Firebase Firestore
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 text-[11px] text-slate-600 dark:text-slate-400">
+                <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-100 dark:border-slate-800">
+                  <div className="font-mono font-semibold text-slate-900 dark:text-white">riaTrainingData</div>
+                  <div className="mt-0.5">Corpus Q&amp;A, documents, dialog &amp; code snippets</div>
+                </div>
+                <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-100 dark:border-slate-800">
+                  <div className="font-mono font-semibold text-slate-900 dark:text-white">riaPictureTraining</div>
+                  <div className="mt-0.5">Trained SVG &amp; CSS visual assets</div>
+                </div>
+                <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-100 dark:border-slate-800">
+                  <div className="font-mono font-semibold text-slate-900 dark:text-white">riaDictionary/global</div>
+                  <div className="mt-0.5">Custom word definitions &amp; synonym weights</div>
+                </div>
+                <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-100 dark:border-slate-800">
+                  <div className="font-mono font-semibold text-slate-900 dark:text-white">learningQueue</div>
+                  <div className="mt-0.5">Unanswered prompts &amp; corrections from chats</div>
+                </div>
+                <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-100 dark:border-slate-800">
+                  <div className="font-mono font-semibold text-slate-900 dark:text-white">riaBrain &amp; Shards</div>
+                  <div className="mt-0.5">Deployed manifests + sharded MLP/n-gram weights</div>
+                </div>
+              </div>
+            </div>
+
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400">
               <div className="space-y-1">
                 <div className="font-medium text-slate-900 dark:text-white">Hugging Face Hub + 512 MB RAM</div>
@@ -2297,7 +2486,14 @@ export function BrainStudioView({
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={onLoadStarterCorpus}
+                  onClick={async () => {
+                    setErrorMsg(null);
+                    try {
+                      await onLoadStarterCorpus();
+                    } catch (err) {
+                      setErrorMsg(err instanceof Error ? err.message : 'Failed to load starter corpus.');
+                    }
+                  }}
                   className="h-8 px-3 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
                 >
                   Load starter corpus
@@ -2501,7 +2697,14 @@ export function BrainStudioView({
                           </button>
                           <button
                             type="button"
-                            onClick={() => onDeleteTrainingSample(s.id)}
+                            onClick={async () => {
+                              setErrorMsg(null);
+                              try {
+                                await onDeleteTrainingSample(s.id);
+                              } catch (err) {
+                                setErrorMsg(err instanceof Error ? err.message : 'Failed to delete corpus sample.');
+                              }
+                            }}
                             className="p-1.5 text-slate-400 hover:text-rose-500 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800"
                             title="Remove training example"
                           >
@@ -2690,7 +2893,14 @@ export function BrainStudioView({
                       </div>
                       <button
                         type="button"
-                        onClick={() => onDeleteTrainingSample(s.id)}
+                        onClick={async () => {
+                          setErrorMsg(null);
+                          try {
+                            await onDeleteTrainingSample(s.id);
+                          } catch (err) {
+                            setErrorMsg(err instanceof Error ? err.message : 'Failed to delete code lesson.');
+                          }
+                        }}
                         aria-label="Delete code lesson"
                         className="p-1 text-slate-400 hover:text-rose-500 shrink-0"
                       >
@@ -2867,7 +3077,14 @@ export function BrainStudioView({
                         </button>
                         <button
                           type="button"
-                          onClick={() => onDeletePictureSample(pic.id)}
+                          onClick={async () => {
+                            setErrorMsg(null);
+                            try {
+                              await onDeletePictureSample(pic.id);
+                            } catch (err) {
+                              setErrorMsg(err instanceof Error ? err.message : 'Failed to delete picture.');
+                            }
+                          }}
                           className="p-1 text-slate-400 hover:text-rose-500"
                           title="Delete picture"
                         >
@@ -2963,9 +3180,12 @@ export function BrainStudioView({
                           disabled={reviewingId === item.id}
                           onClick={async () => {
                             setReviewingId(item.id);
+                            setErrorMsg(null);
                             try {
                               await onReviewQueueItem(item, 'approved', draft.trim() || item.response);
                               setStatusMsg('Approved and added to Corpus for the next training run.');
+                            } catch (err) {
+                              setErrorMsg(err instanceof Error ? err.message : 'Failed to approve queue item.');
                             } finally {
                               setReviewingId(null);
                             }
@@ -2980,8 +3200,11 @@ export function BrainStudioView({
                           disabled={reviewingId === item.id}
                           onClick={async () => {
                             setReviewingId(item.id);
+                            setErrorMsg(null);
                             try {
                               await onReviewQueueItem(item, 'rejected');
+                            } catch (err) {
+                              setErrorMsg(err instanceof Error ? err.message : 'Failed to reject queue item.');
                             } finally {
                               setReviewingId(null);
                             }

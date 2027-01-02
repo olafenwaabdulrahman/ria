@@ -56,6 +56,7 @@ import { triggerDownload } from '../lib/sourceExporter';
 import { generatedFileToBlob, isEditableTextFile } from '../lib/fileExports';
 import { generateSafeId } from '../lib/firebase';
 import { analyzeImageInBrowser } from '../lib/riaMultimodal';
+import riaBrandIcon from '../assets/images/ria_brand_icon_1798669366030.jpg';
 
 interface SpeechRecognitionAlternativeLike {
   transcript: string;
@@ -582,7 +583,15 @@ export function ChatView({
   useEffect(() => {
     return () => {
       stopDictation(true);
-      mediaRecorderRef.current?.stop();
+      const mr = mediaRecorderRef.current;
+      if (mr && mr.state !== 'inactive') {
+        try {
+          mr.stop();
+        } catch {
+          // Ignore already-stopped MediaRecorder
+        }
+      }
+      mediaRecorderRef.current = null;
     };
   }, []);
 
@@ -646,7 +655,15 @@ export function ChatView({
       if (recognitionRef.current) {
         stopDictation(false);
       } else {
-        mediaRecorderRef.current?.stop();
+        const mr = mediaRecorderRef.current;
+        if (mr && mr.state !== 'inactive') {
+          try {
+            mr.stop();
+          } catch {
+            // Ignore already-stopped MediaRecorder
+          }
+        }
+        mediaRecorderRef.current = null;
         setIsRecording(false);
       }
       return;
@@ -1345,7 +1362,7 @@ export function ChatView({
   };
 
   return (
-    <div className="flex h-[calc(100vh-4rem)] min-h-0">
+    <div className="flex flex-1 min-h-0">
       {/* Conversations Overlay Drawer (opened from vertical 3-dot menu) */}
       {showChatsDrawer && (
         <div className="fixed inset-0 z-40 flex">
@@ -1695,7 +1712,7 @@ export function ChatView({
             {messages.length === 0 && (
               <div className="py-12 md:py-16 flex flex-col items-center text-center gap-5">
                 <img
-                  src="/src/assets/images/ria_brand_icon_1798669366030.jpg"
+                  src={riaBrandIcon}
                   alt="ria mark"
                   referrerPolicy="no-referrer"
                   className="w-14 h-14 rounded-xl object-cover border border-slate-200 dark:border-slate-700"
@@ -1816,12 +1833,16 @@ export function ChatView({
                           <button
                             type="button"
                             onClick={async () => {
-                              await onSaveMemoryFromChat(
-                                msg.content.slice(0, 60).replace(/[#*\n]/g, ' ').trim() || 'Saved note',
-                                msg.content.slice(0, 4000)
-                              );
-                              setSavedNoticeId(msg.id);
-                              setTimeout(() => setSavedNoticeId(null), 1800);
+                              try {
+                                await onSaveMemoryFromChat(
+                                  msg.content.slice(0, 60).replace(/[#*\n]/g, ' ').trim() || 'Saved note',
+                                  msg.content.slice(0, 4000)
+                                );
+                                setSavedNoticeId(msg.id);
+                                setTimeout(() => setSavedNoticeId(null), 1800);
+                              } catch (err) {
+                                setNotice(err instanceof Error ? err.message : 'Unable to save to memory.');
+                              }
                             }}
                             className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 hover:text-slate-900 dark:hover:text-white transition-colors"
                             title="Save to ria memory"
@@ -1949,10 +1970,20 @@ export function ChatView({
                           remarkPlugins={[remarkGfm]}
                           components={{
                             pre({ children }) {
-                              const child = React.Children.only(children) as React.ReactElement<{ className?: string; children?: React.ReactNode }> | null;
-                              const className = child?.props?.className || '';
+                              const nodes = React.Children.toArray(children);
+                              const codeEl = nodes.find((n): n is React.ReactElement<{ className?: string; children?: React.ReactNode }> =>
+                                React.isValidElement(n)
+                              );
+                              if (!codeEl) {
+                                return (
+                                  <pre className="!my-3 !p-3 overflow-x-auto text-xs font-mono bg-slate-950 text-slate-100 rounded-lg leading-relaxed">
+                                    {children}
+                                  </pre>
+                                );
+                              }
+                              const className = codeEl.props?.className || '';
                               const match = /language-([^\s]+)/.exec(className);
-                              const rawCode = String(child?.props?.children ?? '').replace(/\n$/, '');
+                              const rawCode = String(codeEl.props?.children ?? '').replace(/\n$/, '');
                               return <CodeBlock language={match?.[1] || 'code'} code={rawCode} />;
                             },
                           }}

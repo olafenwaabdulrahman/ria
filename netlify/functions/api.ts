@@ -10,6 +10,7 @@ import {
 } from '../../src/lib/riaContext';
 import { analyzeFileContent, type ImageAnalysis } from '../../src/lib/riaMultimodal';
 import {
+  editAttachedFile,
   synthesizeCreativeFile,
   synthesizeCreativeSvg,
   synthesizeIntelligentResponse,
@@ -43,6 +44,8 @@ interface BrainSnapshot {
   vocab?: string[];
   ngrams?: Record<string, Array<[string, number]>>;
   trigrams?: Record<string, Array<[string, number]>>;
+  dictionary?: Record<string, string>;
+  synonyms?: Record<string, string[]>;
   knowledge: BrainKnowledgeItem[];
   fetchedAt: number;
 }
@@ -153,6 +156,8 @@ interface FirestoreField {
   integerValue?: string;
   doubleValue?: number;
   booleanValue?: boolean;
+  arrayValue?: { values?: FirestoreField[] };
+  mapValue?: { fields?: Record<string, FirestoreField> };
 }
 
 function strField(fields: Record<string, FirestoreField> | undefined, key: string): string {
@@ -171,6 +176,99 @@ function boolField(fields: Record<string, FirestoreField> | undefined, key: stri
   return Boolean(fields?.[key]?.booleanValue);
 }
 
+function strMapField(fields: Record<string, FirestoreField> | undefined, key: string): Record<string, string> {
+  const raw = fields?.[key]?.mapValue?.fields;
+  if (!raw || typeof raw !== 'object') return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v?.stringValue === 'string') out[k.toLowerCase().trim().slice(0, 64)] = v.stringValue.trim().slice(0, 420);
+  }
+  return out;
+}
+
+function synMapField(fields: Record<string, FirestoreField> | undefined, key: string): Record<string, string[]> {
+  const raw = fields?.[key]?.mapValue?.fields;
+  if (!raw || typeof raw !== 'object') return {};
+  const out: Record<string, string[]> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const vals = v?.arrayValue?.values;
+    if (Array.isArray(vals)) {
+      const list = vals
+        .map((item) => item?.stringValue?.toLowerCase().trim().slice(0, 48))
+        .filter((s): s is string => Boolean(s && s.length >= 2));
+      if (list.length > 0) out[k.toLowerCase().trim().slice(0, 48)] = list;
+    }
+  }
+  return out;
+}
+
+function compareModelVersions(a: string, b: string): number {
+  const segA = a.replace(/^v/i, '').split(/[^0-9]+/).filter(Boolean).map(Number);
+  const segB = b.replace(/^v/i, '').split(/[^0-9]+/).filter(Boolean).map(Number);
+  const len = Math.max(segA.length, segB.length);
+  for (let i = 0; i < len; i++) {
+    const na = segA[i] || 0;
+    const nb = segB[i] || 0;
+    if (na !== nb) return na - nb;
+  }
+  return a.localeCompare(b);
+}
+
+function isAllowedHfHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return (
+    h === 'huggingface.co' ||
+    h === 'cdn-lfs.huggingface.co' ||
+    h === 'cdn-lfs-us-1.huggingface.co' ||
+    h.endsWith('.hf.co')
+  );
+}
+
+async function fetchHfWeights(weightsUrl: string): Promise<string | null> {
+  let currentUrl = weightsUrl.trim();
+  for (let hops = 0; hops < 4; hops++) {
+    let parsed: URL;
+    try {
+      parsed = new URL(currentUrl);
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== 'https:' || !isAllowedHfHost(parsed.hostname)) return null;
+    const res = await fetch(parsed.toString(), {
+      redirect: 'manual',
+      signal: AbortSignal.timeout(10_000),
+      headers: { Accept: 'application/json' },
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      if (!loc) return null;
+      currentUrl = new URL(loc, parsed).toString();
+      continue;
+    }
+    if (!res.ok) return null;
+    const len = Number(res.headers.get('content-length') || '0');
+    if (Number.isFinite(len) && len > 60 * 1024 * 1024) return null;
+    return await res.text();
+  }
+  return null;
+}
+
+async function hydrateNetlifyDictionary(base: string, target: BrainSnapshot): Promise<void> {
+  try {
+    const dictRes = await fetch(`${base}/riaDictionary/global`, { signal: AbortSignal.timeout(5000) });
+    if (!dictRes.ok) return;
+    const dictDoc = (await dictRes.json()) as { fields?: Record<string, FirestoreField> };
+    const entries = strMapField(dictDoc.fields, 'entries');
+    const syn = synMapField(dictDoc.fields, 'synonyms');
+    target.dictionary = { ...(target.dictionary || {}), ...entries };
+    if (Object.keys(syn).length > 0) {
+      target.synonyms = { ...(target.synonyms || {}), ...syn };
+    }
+  } catch {
+    // Optional dictionary doc
+  }
+}
+
 async function fetchPublicBrain(): Promise<BrainSnapshot | null> {
   if (cachedBrain && Date.now() - cachedBrain.fetchedAt < 60_000) {
     return cachedBrain;
@@ -178,42 +276,118 @@ async function fetchPublicBrain(): Promise<BrainSnapshot | null> {
   try {
     const { projectId, databaseId } = loadFirebaseConfig();
     const base = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents`;
-    const manifestRes = await fetch(`${base}/riaBrain/global`);
-    if (!manifestRes.ok) return cachedBrain;
-    const manifestDoc = (await manifestRes.json()) as { fields?: Record<string, FirestoreField> };
-    const fields = manifestDoc.fields;
-    if (!fields || !boolField(fields, 'isPublic')) return null;
 
-    const version = strField(fields, 'version') || '1.0.0';
-    const shardCount = Math.min(20, Math.max(1, numField(fields, 'shardCount') || 1));
-    const safeVer = version.trim().replace(/[^a-zA-Z0-9_-]/g, '_');
-
-    const parts: string[] = [];
-    for (let i = 0; i < shardCount; i++) {
-      let shardRes = await fetch(`${base}/riaBrainShards/v_${safeVer}_shard_${i}`);
-      if (!shardRes.ok && i === 0) {
-        shardRes = await fetch(`${base}/riaBrainShards/shard_0`);
+    let fields: Record<string, FirestoreField> | undefined;
+    try {
+      const qRes = await fetch(`${base}:runQuery`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: 'riaBrain' }],
+            where: {
+              fieldFilter: {
+                field: { fieldPath: 'isPublic' },
+                op: 'EQUAL',
+                value: { booleanValue: true },
+              },
+            },
+            limit: 25,
+          },
+        }),
+        signal: AbortSignal.timeout(7000),
+      });
+      if (qRes.ok) {
+        const rows = (await qRes.json()) as Array<{
+          document?: { name?: string; updateTime?: string; fields?: Record<string, FirestoreField> };
+        }>;
+        const candidates = rows
+          .map((r) => r.document)
+          .filter((d): d is NonNullable<typeof d> => Boolean(d?.fields && boolField(d.fields, 'isPublic')));
+        if (candidates.length > 0) {
+          candidates.sort((a, b) => {
+            const verCmp = compareModelVersions(
+              strField(b.fields, 'version') || '0.0.0',
+              strField(a.fields, 'version') || '0.0.0'
+            );
+            if (verCmp !== 0) return verCmp;
+            const tA = Date.parse(a.updateTime || '') || 0;
+            const tB = Date.parse(b.updateTime || '') || 0;
+            if (tB !== tA) return tB - tA;
+            return (b.name || '').endsWith('/global') ? 1 : -1;
+          });
+          fields = candidates[0]?.fields;
+        }
       }
-      if (!shardRes.ok) continue;
-      const shardDoc = (await shardRes.json()) as { fields?: Record<string, FirestoreField> };
-      const payload = strField(shardDoc.fields, 'payload');
-      if (payload) parts.push(payload);
+    } catch {
+      // Fall back to riaBrain/global below
     }
 
-    if (parts.length === 0) return cachedBrain;
-    const assembled = JSON.parse(parts.join('')) as {
+    if (!fields) {
+      const manifestRes = await fetch(`${base}/riaBrain/global`, { signal: AbortSignal.timeout(7000) });
+      if (!manifestRes.ok) return cachedBrain;
+      const manifestDoc = (await manifestRes.json()) as { fields?: Record<string, FirestoreField> };
+      fields = manifestDoc.fields;
+    }
+
+    if (!fields || !boolField(fields, 'isPublic')) return cachedBrain;
+
+    const version = strField(fields, 'version') || '1.0.0';
+    const storageBackend = strField(fields, 'storageBackend');
+    const weightsUrl = strField(fields, 'weightsUrl');
+
+    type RawAssembledBrain = {
       vocab?: string[];
       ngrams?: Record<string, Array<[string, number]>>;
       trigrams?: Record<string, Array<[string, number]>>;
+      dictionary?: Record<string, string>;
+      synonyms?: Record<string, string[]>;
       knowledge?: Array<{ intent?: string; prompt?: string; response?: string }>;
     };
-    if (!Array.isArray(assembled.knowledge)) return cachedBrain;
+    let assembled: RawAssembledBrain | null = null;
 
-    cachedBrain = {
+    if (storageBackend === 'huggingface' && weightsUrl) {
+      const hfRaw = await fetchHfWeights(weightsUrl);
+      if (hfRaw) {
+        try {
+          assembled = JSON.parse(hfRaw) as RawAssembledBrain;
+        } catch {
+          assembled = null;
+        }
+      }
+    }
+
+    if (!assembled || !Array.isArray(assembled.knowledge)) {
+      const shardCount = Math.min(20, Math.max(1, numField(fields, 'shardCount') || 1));
+      const safeVer = version.trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+
+      const parts: string[] = [];
+      for (let i = 0; i < shardCount; i++) {
+        let shardRes = await fetch(`${base}/riaBrainShards/v_${safeVer}_shard_${i}`, {
+          signal: AbortSignal.timeout(7000),
+        });
+        if (!shardRes.ok && i === 0) {
+          shardRes = await fetch(`${base}/riaBrainShards/shard_0`, { signal: AbortSignal.timeout(7000) });
+        }
+        if (!shardRes.ok) continue;
+        const shardDoc = (await shardRes.json()) as { fields?: Record<string, FirestoreField> };
+        const payload = strField(shardDoc.fields, 'payload');
+        if (payload) parts.push(payload);
+      }
+
+      if (parts.length === 0) return cachedBrain;
+      assembled = JSON.parse(parts.join('')) as RawAssembledBrain;
+    }
+
+    if (!assembled || !Array.isArray(assembled.knowledge)) return cachedBrain;
+
+    const nextBrain: BrainSnapshot = {
       version,
       vocab: Array.isArray(assembled.vocab) ? assembled.vocab.slice(0, 1800) : [],
       ngrams: assembled.ngrams && typeof assembled.ngrams === 'object' ? assembled.ngrams : {},
       trigrams: assembled.trigrams && typeof assembled.trigrams === 'object' ? assembled.trigrams : {},
+      dictionary: assembled.dictionary && typeof assembled.dictionary === 'object' ? assembled.dictionary : {},
+      synonyms: assembled.synonyms && typeof assembled.synonyms === 'object' ? assembled.synonyms : {},
       knowledge: assembled.knowledge.slice(0, 350).map((k) => ({
         intent: String(k.intent || 'general').slice(0, 64),
         prompt: String(k.prompt || '').slice(0, 600),
@@ -221,6 +395,8 @@ async function fetchPublicBrain(): Promise<BrainSnapshot | null> {
       })),
       fetchedAt: Date.now(),
     };
+    await hydrateNetlifyDictionary(base, nextBrain);
+    cachedBrain = nextBrain;
     return cachedBrain;
   } catch {
     return cachedBrain;
@@ -233,16 +409,34 @@ async function fetchPublicPictures(): Promise<PictureSample[]> {
   }
   try {
     const { projectId, databaseId } = loadFirebaseConfig();
-    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/riaPictureTraining?pageSize=50`;
-    const res = await fetch(url);
+    const docRoot = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents`;
+    const res = await fetch(`${docRoot}:runQuery`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: 'riaPictureTraining' }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: 'isPublic' },
+              op: 'EQUAL',
+              value: { booleanValue: true },
+            },
+          },
+          limit: 50,
+        },
+      }),
+      signal: AbortSignal.timeout(7000),
+    });
     if (!res.ok) return cachedPictures?.items ?? [];
-    const data = (await res.json()) as {
-      documents?: Array<{ name?: string; fields?: Record<string, FirestoreField> }>;
-    };
+    const rows = (await res.json()) as Array<{
+      document?: { name?: string; fields?: Record<string, FirestoreField> };
+    }>;
     const items: PictureSample[] = [];
-    for (const docItem of data.documents ?? []) {
-      const f = docItem.fields;
-      if (!f || !boolField(f, 'isPublic')) continue;
+    for (const row of rows) {
+      const docItem = row.document;
+      const f = docItem?.fields;
+      if (!docItem || !f || !boolField(f, 'isPublic')) continue;
       const svg = sanitizeSvg(strField(f, 'svg'));
       if (!svg.includes('<svg')) continue;
       items.push({
@@ -565,6 +759,8 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
         vocab: Array.isArray(body.vocab) ? (body.vocab as string[]).slice(0, 1800) : cachedBrain?.vocab || [],
         ngrams: body.ngrams && typeof body.ngrams === 'object' ? (body.ngrams as Record<string, Array<[string, number]>>) : cachedBrain?.ngrams || {},
         trigrams: body.trigrams && typeof body.trigrams === 'object' ? (body.trigrams as Record<string, Array<[string, number]>>) : cachedBrain?.trigrams || {},
+        dictionary: body.dictionary && typeof body.dictionary === 'object' ? (body.dictionary as Record<string, string>) : cachedBrain?.dictionary || {},
+        synonyms: body.synonyms && typeof body.synonyms === 'object' ? (body.synonyms as Record<string, string[]>) : cachedBrain?.synonyms || {},
         knowledge: (body.knowledge as Array<{ intent?: string; prompt?: string; response?: string }>)
           .slice(0, 350)
           .map((k) => ({
@@ -693,7 +889,29 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
       thoughts.push(`Analyzed ${attachments.length} attachment(s).`);
     }
 
-    if (understanding.intentType === 'file_gen') {
+    for (const att of attachments) {
+      if (att.textContent) {
+        const edited = editAttachedFile(
+          message,
+          { name: String(att.name || 'file.txt'), mimeType: String(att.mimeType || 'text/plain'), content: att.textContent },
+          brain
+        );
+        if (edited) {
+          generatedFiles.push({
+            id: `file_${Date.now()}_${generatedFiles.length}`,
+            name: edited.name,
+            mimeType: edited.mimeType,
+            content: edited.content,
+            createdAt: Date.now(),
+          });
+          parts.push(`${edited.summary} Use the download or preview button below.`);
+          thoughts.push(`Edited attached file "${att.name || 'file'}" -> "${edited.name}".`);
+          break;
+        }
+      }
+    }
+
+    if (generatedFiles.length === 0 && understanding.intentType === 'file_gen') {
       const created = synthesizeCreativeFile(message, brain);
       generatedFiles.push({
         id: `file_${Date.now()}`,

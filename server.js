@@ -2049,7 +2049,10 @@ function consolidateBrainSnapshot(brain, options = {}) {
 }
 
 // server.ts
-var ADMIN_EMAIL = "mulikatolafenwa822@gmail.com";
+var ADMIN_EMAILS = /* @__PURE__ */ new Set([
+  "mulikatolafenwa822@gmail.com",
+  "olafenwaabdulrahman@gmail.com"
+]);
 var app = express();
 var PORT = Number(process.env.PORT || 3e3);
 var IS_PROD = process.env.NODE_ENV === "production";
@@ -2282,7 +2285,7 @@ async function verifyFirebaseIdToken(req) {
   };
 }
 function isAdminUser(user) {
-  return Boolean(user && user.email === ADMIN_EMAIL && user.emailVerified);
+  return Boolean(user && user.emailVerified && ADMIN_EMAILS.has(user.email.toLowerCase()));
 }
 async function requireVerifiedUser(req, res) {
   const user = await verifyFirebaseIdToken(req);
@@ -2698,6 +2701,28 @@ function fsNum(fields, key) {
 function fsBool(fields, key) {
   return Boolean(fields?.[key]?.booleanValue);
 }
+function fsStrMap(fields, key) {
+  const raw = fields?.[key]?.mapValue?.fields;
+  if (!raw || typeof raw !== "object") return {};
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v?.stringValue === "string") out[k] = v.stringValue;
+  }
+  return out;
+}
+function fsSynMap(fields, key) {
+  const raw = fields?.[key]?.mapValue?.fields;
+  if (!raw || typeof raw !== "object") return {};
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const vals = v?.arrayValue?.values;
+    if (Array.isArray(vals)) {
+      const list = vals.map((item) => item?.stringValue).filter((s) => typeof s === "string" && s.length > 0);
+      if (list.length > 0) out[k] = list;
+    }
+  }
+  return out;
+}
 var MAX_EXTERNAL_WEIGHTS_BYTES = 180 * 1024 * 1024;
 var HF_TIMEOUT_MS = 15e3;
 function isAllowedHuggingFaceHost(hostname) {
@@ -2754,6 +2779,235 @@ async function fetchHuggingFaceWeights(weightsUrl) {
   }
   return null;
 }
+var DEFAULT_HF_REPO_ID = "Olafenwa/ria-core-1";
+function parseHfRepoId(rawRepoOrUrl) {
+  const candidate = (rawRepoOrUrl || "").trim();
+  if (candidate) {
+    if (/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(candidate)) {
+      return candidate;
+    }
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol === "https:" && isAllowedHuggingFaceHost(parsed.hostname)) {
+        const segs = parsed.pathname.split("/").filter(Boolean);
+        if (segs.length >= 2 && /^[a-zA-Z0-9._-]+$/.test(segs[0]) && /^[a-zA-Z0-9._-]+$/.test(segs[1])) {
+          return `${segs[0]}/${segs[1]}`;
+        }
+      }
+    } catch {
+    }
+  }
+  const envRepo = (process.env.HF_REPO_ID || "").trim();
+  if (/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(envRepo)) return envRepo;
+  return DEFAULT_HF_REPO_ID;
+}
+var hfSyncState = {
+  repoId: parseHfRepoId(),
+  lastSyncedAt: null,
+  lastCommitUrl: null,
+  lastStatus: process.env.HF_TOKEN?.trim() ? "idle" : "unconfigured",
+  lastError: null,
+  lastSummary: null
+};
+var hfSyncTimer = null;
+var inflightHfCommit = null;
+var latestFullWeightsOverride = null;
+var latestInt8PackageOverride = null;
+function getHfPublicStatus() {
+  const configured = Boolean(process.env.HF_TOKEN && process.env.HF_TOKEN.trim().length > 5);
+  return {
+    configured,
+    autoSyncEnabled: configured,
+    repoId: hfSyncState.repoId,
+    repoUrl: `https://huggingface.co/${hfSyncState.repoId}`,
+    lastSyncedAt: hfSyncState.lastSyncedAt,
+    lastCommitUrl: hfSyncState.lastCommitUrl,
+    lastStatus: configured ? hfSyncState.lastStatus : "unconfigured",
+    lastError: hfSyncState.lastError,
+    lastSummary: hfSyncState.lastSummary
+  };
+}
+async function ensureHfRepoExists(repoId, token) {
+  const [owner, name] = repoId.split("/");
+  if (!owner || !name) return;
+  try {
+    await fetch("https://huggingface.co/api/repos/create", {
+      method: "POST",
+      signal: AbortSignal.timeout(1e4),
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        type: "model",
+        name,
+        organization: owner,
+        private: false
+      })
+    });
+  } catch {
+  }
+}
+async function commitServerBrainToHuggingFace(reason, opts) {
+  const token = (process.env.HF_TOKEN || "").trim();
+  if (opts?.repoId) hfSyncState.repoId = parseHfRepoId(opts.repoId);
+  if (opts?.fullWeightsJson) latestFullWeightsOverride = opts.fullWeightsJson;
+  if (opts?.int8PackageJson) latestInt8PackageOverride = opts.int8PackageJson;
+  if (!token) {
+    hfSyncState.lastStatus = "unconfigured";
+    hfSyncState.lastError = "Set HF_TOKEN (with Hugging Face write access) in server secrets to enable automatic commits.";
+    return { ok: false, error: hfSyncState.lastError };
+  }
+  if (inflightHfCommit) return inflightHfCommit;
+  inflightHfCommit = (async () => {
+    hfSyncState.lastStatus = "syncing";
+    hfSyncState.lastError = null;
+    try {
+      await Promise.all([ensureServerBrain(), ensureServerPictures()]);
+      if (!serverBrain) {
+        throw new Error("No Cloud Brain weights loaded yet to commit.");
+      }
+      const repoId = hfSyncState.repoId;
+      const [owner, name] = repoId.split("/");
+      if (!owner || !name) {
+        throw new Error(`Invalid Hugging Face repository ID: ${repoId}`);
+      }
+      await ensureHfRepoExists(repoId, token);
+      const version = serverBrain.version || "1.0.0";
+      const canonicalWeightsJson = latestFullWeightsOverride || JSON.stringify({
+        version,
+        architecture: "ria-core-cloud-snapshot",
+        vocab: serverBrain.vocab,
+        ngrams: serverBrain.ngrams,
+        trigrams: serverBrain.trigrams,
+        dictionary: serverBrain.dictionary,
+        synonyms: serverBrain.synonyms || {},
+        knowledge: serverBrain.knowledge,
+        updatedAt: serverBrain.updatedAt
+      });
+      const dictPayloadJson = JSON.stringify(
+        {
+          version,
+          entries: serverBrain.dictionary || {},
+          synonyms: serverBrain.synonyms || {},
+          updatedAt: Date.now()
+        },
+        null,
+        2
+      );
+      const picturesJson = JSON.stringify(serverPictures, null, 2);
+      const configJson = JSON.stringify(
+        {
+          model_type: "ria-core",
+          architecture: "128x48 ReLU MLP + Adam + Trigram/Bigram + Dictionary",
+          version,
+          vocab_size: serverBrain.vocab?.length || 0,
+          knowledge_count: serverBrain.knowledge.length,
+          dictionary_count: Object.keys(serverBrain.dictionary || {}).length,
+          synonym_groups: Object.keys(serverBrain.synonyms || {}).length,
+          picture_count: serverPictures.length,
+          updated_at: (/* @__PURE__ */ new Date()).toISOString()
+        },
+        null,
+        2
+      );
+      const readmeMd = [
+        `---`,
+        `license: mit`,
+        `tags:`,
+        `- ria-core`,
+        `- pure-js`,
+        `- wasm`,
+        `---`,
+        `# ria-core (\`v${version}\`)`,
+        ``,
+        `Open-source pure-JS/WebAssembly neural workspace weights automatically synced from **ria Cloud Brain**.`,
+        ``,
+        `- **Version**: \`v${version}\``,
+        `- **Vocabulary size**: ${serverBrain.vocab?.length || 0}`,
+        `- **Knowledge concepts**: ${serverBrain.knowledge.length}`,
+        `- **Dictionary definitions**: ${Object.keys(serverBrain.dictionary || {}).length}`,
+        `- **Trained visual assets**: ${serverPictures.length}`,
+        `- **Last sync trigger**: \`${reason}\` (${(/* @__PURE__ */ new Date()).toISOString()})`,
+        ``,
+        `## Files`,
+        `- \`ria-core-weights.json\` \u2014 Latest live Cloud Brain weights`,
+        `- \`ria-core-v${version}-weights.json\` \u2014 Versioned checkpoint snapshot`,
+        ...latestInt8PackageOverride ? [`- \`ria-core-v${version}-hf-int8.json\` \u2014 Int8-quantized weights package`] : [],
+        `- \`dictionary.json\` \u2014 Admin-curated dictionary & synonyms`,
+        `- \`pictures.json\` \u2014 Public SVG/CSS trained visual assets`,
+        ``
+      ].join("\n");
+      const summary = `Sync ria-core v${version} (${reason})`;
+      const fileEntries = [
+        { path: "ria-core-weights.json", content: canonicalWeightsJson },
+        { path: `ria-core-v${version}-weights.json`, content: canonicalWeightsJson },
+        { path: "dictionary.json", content: dictPayloadJson },
+        { path: "pictures.json", content: picturesJson },
+        { path: "config.json", content: configJson },
+        { path: "README.md", content: readmeMd }
+      ];
+      if (latestInt8PackageOverride) {
+        fileEntries.push({
+          path: `ria-core-v${version}-hf-int8.json`,
+          content: latestInt8PackageOverride
+        });
+      }
+      const ndjsonLines = [
+        JSON.stringify({ key: "header", value: { summary } }),
+        ...fileEntries.map(
+          (f) => JSON.stringify({
+            key: "file",
+            value: {
+              path: f.path,
+              encoding: "base64",
+              content: Buffer.from(f.content, "utf8").toString("base64")
+            }
+          })
+        )
+      ].join("\n");
+      const commitEndpoint = `https://huggingface.co/api/models/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/commit/main`;
+      const res = await fetch(commitEndpoint, {
+        method: "POST",
+        signal: AbortSignal.timeout(25e3),
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/x-ndjson"
+        },
+        body: ndjsonLines
+      });
+      if (!res.ok) {
+        const errText = (await res.text().catch(() => "")).slice(0, 260);
+        throw new Error(`Hugging Face Hub HTTP ${res.status}${errText ? `: ${errText}` : ""}`);
+      }
+      const data = await res.json().catch(() => ({}));
+      const commitUrl = data.commitUrl || (data.commitOid ? `https://huggingface.co/${repoId}/commit/${data.commitOid}` : `https://huggingface.co/${repoId}`);
+      hfSyncState.lastSyncedAt = Date.now();
+      hfSyncState.lastCommitUrl = commitUrl;
+      hfSyncState.lastStatus = "synced";
+      hfSyncState.lastError = null;
+      hfSyncState.lastSummary = summary;
+      return { ok: true, commitUrl };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Hugging Face commit failed.";
+      hfSyncState.lastStatus = "error";
+      hfSyncState.lastError = msg;
+      return { ok: false, error: msg };
+    } finally {
+      inflightHfCommit = null;
+    }
+  })();
+  return inflightHfCommit;
+}
+function scheduleHuggingFaceSync(reason, delayMs = 6e3) {
+  if (!process.env.HF_TOKEN?.trim()) return;
+  if (hfSyncTimer) clearTimeout(hfSyncTimer);
+  hfSyncTimer = setTimeout(() => {
+    hfSyncTimer = null;
+    void commitServerBrainToHuggingFace(reason).catch(() => {
+    });
+  }, delayMs);
+}
 function sanitizeDictionaryPayload(raw, maxEntries = 220) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   const out = {};
@@ -2769,6 +3023,21 @@ function sanitizeDictionaryPayload(raw, maxEntries = 220) {
   }
   return out;
 }
+function sanitizeSynonymsPayload(raw, maxGroups = 240) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw)) {
+    if (count >= maxGroups || !Array.isArray(v)) continue;
+    const key = String(k || "").toLowerCase().trim().slice(0, 48);
+    const list = v.map((item) => String(item || "").toLowerCase().trim().slice(0, 48)).filter((s) => s.length >= 2).slice(0, 20);
+    if (key.length >= 2 && list.length > 0) {
+      out[key] = list;
+      count += 1;
+    }
+  }
+  return out;
+}
 function hydrateServerBrainPayload(version, assembled) {
   if (!Array.isArray(assembled.knowledge)) return null;
   return {
@@ -2777,6 +3046,7 @@ function hydrateServerBrainPayload(version, assembled) {
     ngrams: assembled.ngrams && typeof assembled.ngrams === "object" ? assembled.ngrams : {},
     trigrams: assembled.trigrams && typeof assembled.trigrams === "object" ? assembled.trigrams : {},
     dictionary: sanitizeDictionaryPayload(assembled.dictionary, 220),
+    synonyms: sanitizeSynonymsPayload(assembled.synonyms, 240),
     knowledge: assembled.knowledge.slice(0, 380).map((k) => ({
       intent: String(k.intent || "general").slice(0, 64),
       prompt: String(k.prompt || "").slice(0, 600),
@@ -2784,6 +3054,22 @@ function hydrateServerBrainPayload(version, assembled) {
     })),
     updatedAt: Date.now()
   };
+}
+async function hydrateGlobalDictionary(base, target) {
+  try {
+    const dictRes = await fetch(`${base}/riaDictionary/global`, {
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS)
+    });
+    if (!dictRes.ok) return;
+    const dictDoc = await dictRes.json();
+    const persistedEntries = sanitizeDictionaryPayload(fsStrMap(dictDoc.fields, "entries"), 320);
+    const persistedSyn = sanitizeSynonymsPayload(fsSynMap(dictDoc.fields, "synonyms"), 240);
+    target.dictionary = { ...target.dictionary || {}, ...persistedEntries };
+    if (Object.keys(persistedSyn).length > 0) {
+      target.synonyms = { ...target.synonyms || {}, ...persistedSyn };
+    }
+  } catch {
+  }
 }
 function computeServerMemoryStats() {
   const mem = process.memoryUsage();
@@ -2885,12 +3171,14 @@ async function ensureServerBrain() {
       const storageBackend = fsStr(fields, "storageBackend");
       const weightsUrl = fsStr(fields, "weightsUrl");
       if (storageBackend === "huggingface" && weightsUrl) {
+        hfSyncState.repoId = parseHfRepoId(weightsUrl);
         const hfJson = await fetchHuggingFaceWeights(weightsUrl);
         if (hfJson) {
           try {
             const parsed = JSON.parse(hfJson);
             const hydrated2 = hydrateServerBrainPayload(version, parsed);
             if (hydrated2) {
+              await hydrateGlobalDictionary(base, hydrated2);
               serverBrain = hydrated2;
               return serverBrain;
             }
@@ -2917,6 +3205,10 @@ async function ensureServerBrain() {
       const assembled = JSON.parse(parts.join(""));
       const hydrated = hydrateServerBrainPayload(version, assembled);
       if (hydrated) {
+        await hydrateGlobalDictionary(base, hydrated);
+        if (storageBackend === "huggingface" && weightsUrl) {
+          hfSyncState.repoId = parseHfRepoId(weightsUrl);
+        }
         serverBrain = hydrated;
       }
       return serverBrain;
@@ -2936,14 +3228,32 @@ async function ensureServerPictures() {
   inflightPicturesFetch = (async () => {
     try {
       const { projectId, databaseId } = getFirebaseRestConfig();
-      const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/riaPictureTraining?pageSize=50`;
-      const res = await fetch(url, { signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) });
+      const docRoot = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents`;
+      const res = await fetch(`${docRoot}:runQuery`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: "riaPictureTraining" }],
+            where: {
+              fieldFilter: {
+                field: { fieldPath: "isPublic" },
+                op: "EQUAL",
+                value: { booleanValue: true }
+              }
+            },
+            limit: 50
+          }
+        }),
+        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS)
+      });
       if (!res.ok) return serverPictures;
-      const data = await res.json();
+      const rows = await res.json();
       const items = [];
-      for (const docItem of data.documents ?? []) {
-        const f = docItem.fields;
-        if (!f || !fsBool(f, "isPublic")) continue;
+      for (const row of rows) {
+        const docItem = row.document;
+        const f = docItem?.fields;
+        if (!docItem || !f || !fsBool(f, "isPublic")) continue;
         const svg = serverSanitizeSvg(fsStr(f, "svg")).slice(0, 25e4);
         if (!svg.includes("<svg")) continue;
         items.push({
@@ -3024,8 +3334,103 @@ app.post("/api/brain/sync", async (req, res) => {
     res.status(400).json({ error: "Invalid brain knowledge entries." });
     return;
   }
+  if (body.synonyms && typeof body.synonyms === "object") {
+    hydrated.synonyms = body.synonyms;
+  }
   serverBrain = hydrated;
-  res.json({ ok: true, version: serverBrain.version, knowledgeCount: serverBrain.knowledge.length });
+  if (typeof body.weightsUrl === "string" && body.weightsUrl.trim()) {
+    hfSyncState.repoId = parseHfRepoId(body.weightsUrl);
+  }
+  if (typeof body.fullWeightsJson === "string" && body.fullWeightsJson.length <= 15e6) {
+    latestFullWeightsOverride = body.fullWeightsJson;
+  }
+  if (typeof body.int8PackageJson === "string" && body.int8PackageJson.length <= 15e6) {
+    latestInt8PackageOverride = body.int8PackageJson;
+  }
+  scheduleHuggingFaceSync("admin_checkpoint_deploy", 1500);
+  res.json({
+    ok: true,
+    version: serverBrain.version,
+    knowledgeCount: serverBrain.knowledge.length,
+    huggingFace: getHfPublicStatus()
+  });
+});
+app.post("/api/brain/learn-sample", async (req, res) => {
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
+  await ensureServerBrain();
+  const parsed = z.object({
+    intent: z.string().min(1).max(64).default("general"),
+    prompt: z.string().min(1).max(1200),
+    response: z.string().min(1).max(6e3)
+  }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid training sample payload." });
+    return;
+  }
+  if (serverBrain) {
+    const cleanPrompt = parsed.data.prompt.trim().slice(0, 600);
+    const cleanResp = parsed.data.response.trim().slice(0, 4e3);
+    const idx = serverBrain.knowledge.findIndex(
+      (k) => k.prompt.toLowerCase().trim() === cleanPrompt.toLowerCase()
+    );
+    const entry = { intent: parsed.data.intent, prompt: cleanPrompt, response: cleanResp };
+    if (idx >= 0) {
+      serverBrain.knowledge[idx] = entry;
+    } else {
+      serverBrain.knowledge.unshift(entry);
+      if (serverBrain.knowledge.length > 380) {
+        serverBrain.knowledge = serverBrain.knowledge.slice(0, 380);
+      }
+    }
+    latestFullWeightsOverride = null;
+    latestInt8PackageOverride = null;
+    serverBrain.updatedAt = Date.now();
+    scheduleHuggingFaceSync("cloud_brain_learned_sample", 5e3);
+  }
+  res.json({ ok: true, knowledgeCount: serverBrain?.knowledge.length || 0 });
+});
+app.get("/api/brain/export-weights", async (req, res) => {
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
+  await ensureServerBrain();
+  if (!serverBrain) {
+    res.status(404).json({ error: "No published Cloud Brain loaded yet." });
+    return;
+  }
+  res.json({
+    ok: true,
+    weights: {
+      version: serverBrain.version,
+      architecture: "ria-core-cloud-snapshot",
+      vocab: serverBrain.vocab,
+      ngrams: serverBrain.ngrams,
+      trigrams: serverBrain.trigrams,
+      dictionary: serverBrain.dictionary,
+      synonyms: serverBrain.synonyms || {},
+      knowledge: serverBrain.knowledge,
+      updatedAt: serverBrain.updatedAt
+    }
+  });
+});
+app.post("/api/brain/hf-sync", async (req, res) => {
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
+  const body = req.body;
+  const result = await commitServerBrainToHuggingFace(body?.reason || "manual_admin_commit", {
+    repoId: typeof body?.repoId === "string" ? body.repoId : void 0,
+    fullWeightsJson: typeof body?.fullWeightsJson === "string" && body.fullWeightsJson.length <= 15e6 ? body.fullWeightsJson : void 0,
+    int8PackageJson: typeof body?.int8PackageJson === "string" && body.int8PackageJson.length <= 15e6 ? body.int8PackageJson : void 0
+  });
+  if (!result.ok) {
+    res.status(hfSyncState.lastStatus === "unconfigured" ? 400 : 502).json({
+      ok: false,
+      error: result.error,
+      huggingFace: getHfPublicStatus()
+    });
+    return;
+  }
+  res.json({ ok: true, commitUrl: result.commitUrl, huggingFace: getHfPublicStatus() });
 });
 app.post("/api/brain/pictures-sync", async (req, res) => {
   const admin = await requireAdmin(req, res);
@@ -3044,6 +3449,7 @@ app.post("/api/brain/pictures-sync", async (req, res) => {
     description: String(p.description || "").slice(0, 400)
   })).filter((p) => p.svg.includes("<svg"));
   serverPicturesFetchedAt = Date.now();
+  scheduleHuggingFaceSync("pictures_update", 5e3);
   res.json({ ok: true, count: serverPictures.length });
 });
 app.post("/api/brain/dictionary-sync", async (req, res) => {
@@ -3078,6 +3484,8 @@ app.post("/api/brain/dictionary-sync", async (req, res) => {
   if (serverBrain) {
     serverBrain.dictionary = merged;
     serverBrain.updatedAt = Date.now();
+    latestFullWeightsOverride = null;
+    scheduleHuggingFaceSync("dictionary_update", 3e3);
   }
   res.json({ ok: true, dictionaryCount: Object.keys(merged).length, synonymCount });
 });
@@ -3107,6 +3515,8 @@ Source: ${hit.title} (${hit.url})`
       serverBrain.knowledge = serverBrain.knowledge.slice(0, 350);
     }
     serverBrain.updatedAt = Date.now();
+    latestFullWeightsOverride = null;
+    scheduleHuggingFaceSync("approved_web_hit", 4e3);
   } else if (parsed.data.decision === "reject") {
     dismissedWebHitUrls.add(hit.url);
     if (dismissedWebHitUrls.size > 120) {
@@ -3135,7 +3545,7 @@ app.get("/api/brain/status", async (req, res) => {
     pictureCount: serverPictures.length,
     pendingInsightCount: consolidationState.pendingInsights.length,
     consolidation: serializeConsolidationState(admin),
-    ...admin ? { memory: computeServerMemoryStats(), pendingWebHits } : {}
+    ...admin ? { memory: computeServerMemoryStats(), pendingWebHits, huggingFace: getHfPublicStatus() } : {}
   });
 });
 app.post("/api/brain/optimize", async (req, res) => {
@@ -3166,6 +3576,8 @@ app.post("/api/brain/optimize", async (req, res) => {
     savedBytes: Math.max(0, beforeBytes - afterBytes),
     memory: computeServerMemoryStats()
   });
+  latestFullWeightsOverride = null;
+  scheduleHuggingFaceSync("memory_optimization", 4e3);
 });
 app.post("/api/brain/consolidate", async (req, res) => {
   const admin = await requireAdmin(req, res);
@@ -3231,6 +3643,8 @@ app.post("/api/brain/consolidate/decision", async (req, res) => {
       `Approved ${insight.label}`,
       ...consolidationState.recentInsights
     ].slice(0, 10);
+    latestFullWeightsOverride = null;
+    scheduleHuggingFaceSync("approved_consolidation_insight", 4e3);
   } else {
     consolidationState.dismissedPrompts.add(insight.prompt.toLowerCase().trim());
     if (consolidationState.dismissedPrompts.size > MAX_DISMISSED_PROMPTS) {
@@ -4135,6 +4549,10 @@ async function startServer() {
   }
   const server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`ria server running on http://0.0.0.0:${PORT} (${IS_PROD ? "production" : "development"})`);
+    void ensureServerBrain().catch(() => {
+    });
+    void ensureServerPictures().catch(() => {
+    });
   });
   const shutdown = (signal) => {
     console.log(`Received ${signal}; closing server gracefully...`);
